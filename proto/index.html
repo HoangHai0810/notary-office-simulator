@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Notary Street — Prototype Babylon/WebGPU</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b0e14;font-family:system-ui,sans-serif}
+  #c{width:100%;height:100%;display:block;touch-action:none}
+  #hud{position:fixed;left:12px;top:12px;color:#fff;background:rgba(10,12,18,.55);backdrop-filter:blur(6px);
+       padding:10px 14px;border-radius:12px;font-size:14px;line-height:1.5;user-select:none}
+  #hud b{font-size:15px}
+  #bar{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;display:flex;gap:8px}
+  #bar button{background:rgba(10,12,18,.6);color:#fff;border:1px solid rgba(255,255,255,.25);
+       padding:9px 16px;border-radius:999px;font-size:14px;cursor:pointer;backdrop-filter:blur(6px)}
+  #bar button.on{background:#e8590c;border-color:#e8590c}
+</style>
+<script src="babylon.js"></script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><b>Phố công chứng — prototype đường C</b><br><span id="info">đang khởi tạo…</span></div>
+<div id="bar">
+  <button id="bSun" class="on">Hoàng hôn</button>
+  <button id="bDay">Buổi sáng</button>
+  <button id="bRain">Mưa</button>
+</div>
+<script>
+"use strict";
+// ---------- procedural texture helpers (canvas) ----------
+function makeCanvas(w,h){const c=document.createElement("canvas");c.width=w;c.height=h;return c;}
+function noiseGrid(n,rng){const g=new Float32Array((n+1)*(n+1));for(let i=0;i<g.length;i++)g[i]=rng();
+  for(let x=0;x<=n;x++){g[x+n*(n+1)]=g[x];}for(let y=0;y<=n;y++){g[n+y*(n+1)]=g[y*(n+1)];}return g;}
+function vnoise(g,n,u,v){const x=u*n,y=v*n,xi=Math.floor(x)%n,yi=Math.floor(y)%n;
+  let xf=x-Math.floor(x),yf=y-Math.floor(y);xf=xf*xf*(3-2*xf);yf=yf*yf*(3-2*yf);
+  const a=g[xi+yi*(n+1)],b=g[xi+1+yi*(n+1)],c=g[xi+(yi+1)*(n+1)],d=g[xi+1+(yi+1)*(n+1)];
+  return a+(b-a)*xf+(c-a)*yf+(a-b-c+d)*xf*yf;}
+function mulberry(seed){let s=seed>>>0;return()=>{s=(s+0x6D2B79F5)>>>0;let t=s;t=Math.imul(t^t>>>15,t|1);
+  t^=t+Math.imul(t^t>>>7,t|61);return((t^t>>>14)>>>0)/4294967296;};}
+function texFromCanvas(scene,canvas,repeatU,repeatV){
+  const t=new BABYLON.DynamicTexture("dt",{width:canvas.width,height:canvas.height},scene,false);
+  t.getContext().drawImage(canvas,0,0);t.update();
+  t.wrapU=t.wrapV=BABYLON.Texture.WRAP_ADDRESSMODE;
+  if(repeatU){t.uScale=repeatU;t.vScale=repeatV||repeatU;}
+  return t;}
+
+// Asphalt: shared height field -> albedo + normal + roughness/metallic(ORM-style G=rough,B=metal)
+function asphaltMaps(scene){
+  const W=512,H=256,rng=mulberry(1234);
+  const layers=[[4,.5],[8,.28],[16,.16],[32,.10],[64,.06]].map(([n,a])=>[noiseGrid(n,rng),n,a]);
+  const height=new Float32Array(W*H),wet=new Float32Array(W*H);
+  const wetG=noiseGrid(6,rng),patchG=noiseGrid(4,rng);
+  const potholes=[[0.18,0.62,0.055],[0.55,0.30,0.04],[0.78,0.70,0.065],[0.38,0.82,0.035]];
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+    const u=x/W,v=y/H;let h=0;
+    for(const[g,n,a]of layers)h+=vnoise(g,n,u,v)*a;
+    wet[y*W+x]=Math.max(0,vnoise(wetG,6,u,v)-0.52)*2.2;
+    for(const[px,py,pr]of potholes){
+      let dx=Math.abs(u-px);dx=Math.min(dx,1-dx);const dy=(v-py)*0.5;
+      const d=Math.sqrt(dx*dx+dy*dy);
+      if(d<pr)h-=0.55*(0.5+0.5*Math.cos(d/pr*Math.PI));
+    }
+    height[y*W+x]=h;
+  }
+  const alb=makeCanvas(W,H),nor=makeCanvas(W,H),orm=makeCanvas(W,H);
+  const ai=alb.getContext("2d").createImageData(W,H),
+        ni=nor.getContext("2d").createImageData(W,H),
+        oi=orm.getContext("2d").createImageData(W,H);
+  const patchAt=(u,v)=>vnoise(patchG,4,u,v);
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+    const i=y*W+x,u=x/W,v=y/H,h=height[i],w=Math.min(1,wet[i]);
+    const grain=(rng()-0.5)*0.16;
+    let tone=0.20+h*0.16+grain;                       // asphalt body
+    if(patchAt(u,v)>0.72)tone*=0.82;                  // repair patch
+    tone*=1-w*0.45;                                   // wet = darker
+    const speckle=rng();
+    let r=tone,g=tone*1.02,b=tone*1.10;
+    if(speckle>0.985){r=g=b=tone+0.35;}              // light aggregate
+    if(speckle<0.012){r=g=b=tone*0.4;}                // dark pits
+    // worn centre dashes (v near 0.5)
+    const dash=(Math.abs(v-0.5)<0.018)&&((u*6)%1<0.55);
+    if(dash){const m=0.75-grain;r=g=b=m*(1-w*0.3);}
+    ai.data.set([r*255,g*255,b*255,255],i*4);
+    const hx=height[y*W+((x+1)%W)]-height[y*W+((x-1+W)%W)];
+    const hy=height[((y+1)%H)*W+x]-height[((y-1+H)%H)*W+x];
+    const s=2.6,nx=-hx*s,ny=hy*s,nz=1,il=1/Math.hypot(nx,ny,nz);
+    ni.data.set([(nx*il*0.5+0.5)*255,(ny*il*0.5+0.5)*255,(nz*il*0.5+0.5)*255,255],i*4);
+    let rough=0.95-w*0.65;                            // wet 0.30 / dry 0.95
+    if(patchAt(u,v)>0.72)rough=Math.min(rough,0.55);
+    if(dash)rough=Math.max(rough,0.8);
+    oi.data.set([255,rough*255,0,255],i*4);           // G=roughness B=metallic
+  }
+  alb.getContext("2d").putImageData(ai,0,0);
+  nor.getContext("2d").putImageData(ni,0,0);
+  orm.getContext("2d").putImageData(oi,0,0);
+  return{alb:texFromCanvas(scene,alb,10,1),nor:texFromCanvas(scene,nor,10,1),orm:texFromCanvas(scene,orm,10,1)};
+}
+
+function sidewalkMaps(scene){
+  const W=256,H=256,rng=mulberry(77);
+  const alb=makeCanvas(W,H),nor=makeCanvas(W,H);
+  const ctx=alb.getContext("2d"),nctx=nor.getContext("2d");
+  ctx.fillStyle="#9aa0a6";ctx.fillRect(0,0,W,H);
+  const img=ctx.getImageData(0,0,W,H),nimg=nctx.createImageData(W,H);
+  const g1=noiseGrid(16,rng),g2=noiseGrid(64,rng);
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+    const i=(y*W+x)*4,u=x/W,v=y/H;
+    let tone=0.60+vnoise(g1,16,u,v)*0.10+vnoise(g2,64,u,v)*0.06+(rng()-0.5)*0.05;
+    const joint=(x%64<2)||(y%64<2);
+    if(joint)tone*=0.72;
+    img.data.set([tone*255,tone*255,tone*1.03*255,255],i);
+    const e=joint?0.35:0.5;
+    nimg.data.set([128,128,e*255,255],i);
+  }
+  ctx.putImageData(img,0,0);nctx.putImageData(nimg,0,0);
+  return{alb:texFromCanvas(scene,alb,22,2),nor:texFromCanvas(scene,nor,22,2)};
+}
+
+// Building facade: albedo + emissive windows
+function facadeMaps(scene,seed,base,cols,rows,litRatio){
+  const W=256,H=512,rng=mulberry(seed);
+  const alb=makeCanvas(W,H),emi=makeCanvas(W,H);
+  const ctx=alb.getContext("2d"),ectx=emi.getContext("2d");
+  ctx.fillStyle=base;ctx.fillRect(0,0,W,H);
+  ectx.fillStyle="#000";ectx.fillRect(0,0,W,H);
+  // grime streaks
+  for(let i=0;i<900;i++){ctx.fillStyle=`rgba(0,0,0,${rng()*0.08})`;
+    ctx.fillRect(rng()*W,rng()*H,2+rng()*8,6+rng()*40);}
+  const cw=W/cols,ch=H/rows;
+  for(let r=0;r<rows;r++)for(let c=0;c<cols;c++){
+    const x=c*cw+cw*0.22,y=r*ch+ch*0.18,w=cw*0.56,h=ch*0.62;
+    const lit=rng()<litRatio;
+    ctx.fillStyle=lit?"#ffd9a0":"#2c3540";ctx.fillRect(x,y,w,h);
+    ctx.fillStyle="rgba(255,255,255,0.18)";ctx.fillRect(x,y,w,3);
+    ctx.strokeStyle="rgba(0,0,0,0.45)";ctx.strokeRect(x,y,w,h);
+    if(lit){ectx.fillStyle=rng()<0.7?"#ffb35c":"#cfe6ff";ectx.fillRect(x,y,w,h);}
+  }
+  return{alb:texFromCanvas(scene,alb),emi:texFromCanvas(scene,emi)};
+}
+
+function signTexture(scene,text,bg,fg){
+  const c=makeCanvas(512,96),ctx=c.getContext("2d");
+  ctx.fillStyle=bg;ctx.fillRect(0,0,512,96);
+  ctx.fillStyle=fg;ctx.font="bold 52px system-ui,sans-serif";
+  ctx.textAlign="center";ctx.textBaseline="middle";
+  ctx.fillText(text,256,52);
+  return texFromCanvas(scene,c);
+}
+</script>
+<script>
+// ---------- main ----------
+const canvas=document.getElementById("c");
+const info=document.getElementById("info");
+let engine,rendererName="WebGL2";
+async function makeEngine(){
+  try{
+    if(navigator.gpu&&BABYLON.WebGPUEngine&&await BABYLON.WebGPUEngine.IsSupportedAsync){
+      const e=new BABYLON.WebGPUEngine(canvas,{antialias:true});
+      await e.initAsync();rendererName="WebGPU";return e;
+    }
+  }catch(err){console.warn("WebGPU unavailable, fallback WebGL2",err);}
+  return new BABYLON.Engine(canvas,true,{preserveDrawingBuffer:true});
+}
+const state={mode:"sunset",rain:false};
+let scene,camera,sun,hemi,roadMat,skyMat,shafts=[],lampLights=[],rainPS,pipe;
+
+function pbr(scene,name,opts){
+  const m=new BABYLON.PBRMaterial(name,scene);
+  m.maxSimultaneousLights=6;
+  Object.assign(m,opts||{});
+  return m;
+}
+function box(scene,name,w,h,d,x,y,z,mat,parent){
+  const b=BABYLON.MeshBuilder.CreateBox(name,{width:w,height:h,depth:d},scene);
+  b.position.set(x,y,z);if(mat)b.material=mat;if(parent)b.parent=parent;
+  b.receiveShadows=true;return b;
+}
+
+async function build(){
+  engine=await makeEngine();
+  scene=new BABYLON.Scene(engine);
+  scene.fogMode=BABYLON.Scene.FOGMODE_EXP2;
+  scene.fogDensity=0.011;
+  camera=new BABYLON.FreeCamera("cam",new BABYLON.Vector3(-14,2.0,0),scene);
+  camera.minZ=0.1;camera.fov=1.05;
+  // HDRI image-based lighting (real prefiltered env)
+  try{
+    scene.environmentTexture=BABYLON.CubeTexture.CreateFromPrefilteredData(
+      "environmentSpecular.env",scene);
+    scene.environmentIntensity=0.55;
+  }catch(e){console.warn("env failed",e);}
+  hemi=new BABYLON.HemisphericLight("hemi",new BABYLON.Vector3(0,1,0),scene);
+  hemi.intensity=0.35;
+  sun=new BABYLON.DirectionalLight("sun",new BABYLON.Vector3(0.55,-0.42,0.35),scene);
+  sun.position=new BABYLON.Vector3(-30,26,-18);
+  sun.intensity=2.6;sun.diffuse=new BABYLON.Color3(1,0.62,0.34);
+  const shadow=new BABYLON.ShadowGenerator(2048,sun);
+  shadow.usePercentageCloserFiltering=true;
+  shadow.filteringQuality=BABYLON.ShadowGenerator.QUALITY_HIGH;
+  shadow.bias=0.0004;shadow.normalBias=0.02;
+  scene._shadow=shadow;
+
+  // sky dome (gradient shader)
+  skyMat=new BABYLON.ShaderMaterial("sky",scene,
+    {vertexSource:`attribute vec3 position;uniform mat4 worldViewProjection;varying vec3 vP;void main(){vP=position;gl_Position=worldViewProjection*vec4(position,1.0);}`,
+     fragmentSource:`varying vec3 vP;uniform vec3 top;uniform vec3 mid;uniform vec3 bot;uniform vec3 sunDir;uniform vec3 sunCol;
+      void main(){vec3 d=normalize(vP);float h=clamp(d.y,-0.1,1.0);
+      vec3 col=mix(bot,mid,smoothstep(0.0,0.18,h));col=mix(col,top,smoothstep(0.15,0.65,h));
+      float s=max(dot(d,normalize(sunDir)),0.0);
+      col+=sunCol*(pow(s,220.0)*1.6+pow(s,8.0)*0.35);
+      gl_FragColor=vec4(col,1.0);}`},
+    {attributes:["position"],uniforms:["top","mid","bot","sunDir","sunCol"]});
+  skyMat.backFaceCulling=false;skyMat.disableDepthWrite=true;skyMat.fogEnabled=false;
+  const sky=BABYLON.MeshBuilder.CreateSphere("sky",{diameter:420,segments:24,sideOrientation:BABYLON.Mesh.BACKSIDE},scene);
+  sky.material=skyMat;sky.isPickable=false;
+
+  // road (PBR + SSR target)
+  const am=asphaltMaps(scene);
+  roadMat=pbr(scene,"road",{albedoTexture:am.alb,bumpTexture:am.nor,metallicTexture:am.orm,
+    useRoughnessFromMetallicTextureGreen:true,useMetallnessFromMetallicTextureBlue:true,
+    metallic:0,roughness:1,environmentIntensity:0.9});
+  roadMat.bumpTexture.level=0.9;
+  const road=BABYLON.MeshBuilder.CreateGround("road",{width:90,height:7.2},scene);
+  road.position.set(0,0,3.6);road.material=roadMat;road.receiveShadows=true;
+  // sidewalks
+  const sm=sidewalkMaps(scene);
+  const walkMat=pbr(scene,"walk",{albedoTexture:sm.alb,bumpTexture:sm.nor,metallic:0,roughness:0.92});
+  for(const z of[-1.9,9.1]){
+    const w=box(scene,"walk",90,0.24,3.8,0,0.12,z,walkMat);
+    w.receiveShadows=true;
+  }
+  // kerb stones (instanced)
+  const kerbMat=pbr(scene,"kerb",{albedoColor:new BABYLON.Color3(0.42,0.42,0.44),metallic:0,roughness:0.9});
+  const kerb=BABYLON.MeshBuilder.CreateBox("kerb",{width:0.9,height:0.26,depth:0.24},scene);
+  kerb.material=kerbMat;kerb.isVisible=false;
+  const km=[];
+  for(let x=-44;x<44;x+=0.92){km.push([x,0.13,0.12]);km.push([x,0.13,7.08]);}
+  kerb.alwaysSelectAsActiveMesh=true;
+  for(const[x,y,z]of km)kerb.thinInstanceAdd(BABYLON.Matrix.Translation(x,y,z));
+
+  // buildings both sides with lit windows + shopfronts
+  const shopNames=[["VĂN PHÒNG CÔNG CHỨNG","#7a1f1f","#ffe9c4"],["CÀ PHÊ SÁNG","#14532d","#eaffea"],
+    ["NHÀ SÁCH","#1e3a5f","#dbeafe"],["PHỞ HÀ NỘI","#8a2b12","#fff3e0"],
+    ["TIỆM BÁNH","#6d28d9","#f3e8ff"],["ĐIỆN THOẠI","#0f4c5c","#e0f7fa"]];
+  const rng=mulberry(9);
+  let shopIdx=0;
+  for(const side of[-1,1]){
+    let x=-42;
+    while(x<42){
+      const w=7+rng()*6,h=9+rng()*13,d=6;
+      const base=["#8d8578","#7d7a72","#96897a","#6f7a80","#a08b74"][Math.floor(rng()*5)];
+      const fm=facadeMaps(scene,Math.floor(rng()*1e6),base,Math.max(3,Math.round(w/1.8)),
+        Math.max(4,Math.round(h/2.6)),0.42);
+      const m=pbr(scene,"facade",{albedoTexture:fm.alb,emissiveTexture:fm.emi,
+        emissiveColor:new BABYLON.Color3(1,1,1),metallic:0,roughness:0.94});
+      const z=side<0?-6.8:14.0;
+      const b=box(scene,"bld",w,h,d,x+w/2,h/2,z,m);
+      shadow.addShadowCaster(b);
+      // shopfront: glass + sign + awning
+      const fz=side<0?-3.72:10.92;
+      const glass=pbr(scene,"glass",{albedoColor:new BABYLON.Color3(0.16,0.14,0.11),emissiveColor:new BABYLON.Color3(0.15,0.09,0.04),
+        metallic:0.1,roughness:0.08,environmentIntensity:1.4});
+      box(scene,"shop",w*0.86,2.9,0.12,x+w/2,1.45,fz,glass);
+      const[name,bg,fg]=shopNames[shopIdx++%shopNames.length];
+      const signMat=pbr(scene,"sign",{albedoTexture:signTexture(scene,name,bg,fg),
+        emissiveTexture:signTexture(scene,name,bg,fg),emissiveColor:new BABYLON.Color3(0.85,0.85,0.85),
+        metallic:0,roughness:0.6});
+      const sign=BABYLON.MeshBuilder.CreatePlane("sign",{width:Math.min(w*0.8,6.4),height:0.85},scene);
+      sign.position.set(x+w/2,3.35,fz+(side<0?0.08:-0.08));sign.material=signMat;
+      if(side>0)sign.rotation.y=Math.PI;
+      const awnMat=pbr(scene,"awn",{albedoColor:new BABYLON.Color3(0.55,0.25,0.16),metallic:0,roughness:0.85});
+      const awn=box(scene,"awn",w*0.86,0.08,1.5,x+w/2,2.95,fz+(side<0?0.75:-0.75),awnMat);
+      awn.rotation.x=side<0?0.32:-0.32;shadow.addShadowCaster(awn);
+      // warm interior light spilling out
+      const pl=new BABYLON.PointLight("shopLight",new BABYLON.Vector3(x+w/2,2.4,fz+(side<0?1.1:-1.1)),scene);
+      pl.diffuse=new BABYLON.Color3(1,0.72,0.42);pl.intensity=14;pl.range=9;
+      lampLights.push(pl);
+      x+=w+0.4;
+    }
+  }
+
+  // trees: instanced trunks + foliage blobs with backlit emissive tint
+  const trunkMat=pbr(scene,"trunk",{albedoColor:new BABYLON.Color3(0.23,0.15,0.10),metallic:0,roughness:1});
+  const leafMat=pbr(scene,"leaf",{albedoColor:new BABYLON.Color3(0.16,0.34,0.13),metallic:0,roughness:0.9,
+    emissiveColor:new BABYLON.Color3(0.05,0.10,0.02)});
+  const trunk=BABYLON.MeshBuilder.CreateCylinder("trunk",{height:3.4,diameterTop:0.22,diameterBottom:0.4},scene);
+  trunk.material=trunkMat;
+  const blob=BABYLON.MeshBuilder.CreateIcoSphere("blob",{radius:1.55,subdivisions:2,flat:true},scene);
+  blob.material=leafMat;
+  const treeX=[-30,-21,-12,-3,6,15,24,33];
+  const tm=[],bm=[];
+  for(const x of treeX)for(const z of[-2.6,9.8]){
+    tm.push(BABYLON.Matrix.Translation(x,1.7,z));
+    for(let k=0;k<3;k++){
+      const s=0.75+((x+k*7)%5)*0.12;
+      bm.push(BABYLON.Matrix.Compose(new BABYLON.Vector3(s,s*0.85,s),
+        BABYLON.Quaternion.RotationYawPitchRoll(x+k,z,k),
+        new BABYLON.Vector3(x+(k-1)*0.8,4.1+k*0.55,z+(k%2?0.5:-0.4))));
+    }
+  }
+  trunk.alwaysSelectAsActiveMesh=true;blob.alwaysSelectAsActiveMesh=true;
+  for(const m of tm)trunk.thinInstanceAdd(m);
+  for(const m of bm)blob.thinInstanceAdd(m);
+  
+  shadow.addShadowCaster(trunk);shadow.addShadowCaster(blob);
+
+  // street lamps: pole + emissive head + real point light (many lights at once)
+  const poleMat=pbr(scene,"pole",{albedoColor:new BABYLON.Color3(0.16,0.17,0.19),metallic:0.7,roughness:0.45});
+  const headMat=pbr(scene,"lampHead",{albedoColor:new BABYLON.Color3(1,0.8,0.5),
+    emissiveColor:new BABYLON.Color3(1,0.66,0.30),metallic:0,roughness:0.4});
+  for(let x=-36;x<=36;x+=9)for(const z of[-0.7,7.9]){
+    const pole=BABYLON.MeshBuilder.CreateCylinder("pole",{height:5.2,diameter:0.14},scene);
+    pole.position.set(x,2.6,z);pole.material=poleMat;shadow.addShadowCaster(pole);
+    const arm=box(scene,"arm",0.1,0.1,1.3,x,5.15,z+(z<3?0.6:-0.6),poleMat);
+    const head=BABYLON.MeshBuilder.CreateSphere("head",{diameter:0.34},scene);
+    head.position.set(x,5.05,z+(z<3?1.2:-1.2));head.material=headMat;
+    const pl=new BABYLON.PointLight("lamp",head.position.clone(),scene);
+    pl.diffuse=new BABYLON.Color3(1,0.68,0.34);pl.intensity=26;pl.range=15;
+    lampLights.push(pl);
+    // fake volumetric cone under lamp
+    const cone=BABYLON.MeshBuilder.CreateCylinder("cone",
+      {height:4.9,diameterTop:0.3,diameterBottom:3.4,openEnded:true},scene);
+    cone.position.set(head.position.x,2.55,head.position.z);
+    cone.material=shaftMaterial(scene,0.10);
+    cone.isPickable=false;shafts.push(cone);
+  }
+
+  // parked motorbikes + a car (simple PBR shapes, glossy paint)
+  const paint=pbr(scene,"paint",{albedoColor:new BABYLON.Color3(0.55,0.08,0.08),
+    metallic:0.25,roughness:0.22,environmentIntensity:1.2});
+  const tyre=pbr(scene,"tyre",{albedoColor:new BABYLON.Color3(0.03,0.03,0.03),metallic:0,roughness:0.95});
+  function bike(x,z,ry,col){
+    const g=new BABYLON.TransformNode("bike",scene);g.position.set(x,0,z);g.rotation.y=ry;
+    const m=pbr(scene,"bikePaint",{albedoColor:col,metallic:0.2,roughness:0.3,environmentIntensity:1.1});
+    box(scene,"body",1.5,0.42,0.34,0,0.55,0,m,g);
+    box(scene,"seat",0.8,0.14,0.3,-0.25,0.82,0,tyre,g);
+    for(const wx of[-0.62,0.62]){
+      const wh=BABYLON.MeshBuilder.CreateTorus("wheel",{diameter:0.52,thickness:0.11},scene);
+      wh.position.set(wx,0.28,0);wh.material=tyre;wh.parent=g;shadow.addShadowCaster(wh);
+    }
+    g.getChildMeshes().forEach(mm=>shadow.addShadowCaster(mm));
+    return g;
+  }
+  bike(-8,0.9,0.12,new BABYLON.Color3(0.1,0.35,0.4));
+  bike(-6.4,0.9,-0.06,new BABYLON.Color3(0.7,0.5,0.1));
+  bike(11,6.3,Math.PI+0.1,new BABYLON.Color3(0.2,0.2,0.55));
+  const car=new BABYLON.TransformNode("car",scene);car.position.set(3.5,0,5.6);
+  box(scene,"carBody",4.4,0.62,1.8,0,0.55,0,paint,car);
+  const cabinGlass=pbr(scene,"cabin",{albedoColor:new BABYLON.Color3(0.06,0.08,0.11),
+    metallic:0.2,roughness:0.06,environmentIntensity:1.6});
+  box(scene,"cabin",2.3,0.55,1.65,-0.15,1.1,0,cabinGlass,car);
+  for(const[wx,wz]of[[-1.5,0.85],[1.5,0.85],[-1.5,-0.85],[1.5,-0.85]]){
+    const wh=BABYLON.MeshBuilder.CreateCylinder("cwheel",{height:0.24,diameter:0.66},scene);
+    wh.rotation.x=Math.PI/2;wh.position.set(wx,0.33,wz);wh.material=tyre;wh.parent=car;
+  }
+  car.getChildMeshes().forEach(mm=>shadow.addShadowCaster(mm));
+
+  // rain particles
+  rainPS=new BABYLON.ParticleSystem("rain",6000,scene);
+  const rc=makeCanvas(8,64),rctx=rc.getContext("2d");
+  const grad=rctx.createLinearGradient(0,0,0,64);
+  grad.addColorStop(0,"rgba(255,255,255,0)");grad.addColorStop(0.5,"rgba(255,255,255,0.9)");
+  grad.addColorStop(1,"rgba(255,255,255,0)");
+  rctx.fillStyle=grad;rctx.fillRect(3,0,2,64);
+  rainPS.particleTexture=texFromCanvas(scene,rc);
+  rainPS.emitter=new BABYLON.Vector3(0,14,3.6);
+  rainPS.minEmitBox=new BABYLON.Vector3(-30,0,-8);rainPS.maxEmitBox=new BABYLON.Vector3(30,0,8);
+  rainPS.direction1=new BABYLON.Vector3(-0.6,-1,0);rainPS.direction2=new BABYLON.Vector3(-0.6,-1,0);
+  rainPS.minEmitPower=16;rainPS.maxEmitPower=20;
+  rainPS.minLifeTime=0.7;rainPS.maxLifeTime=0.9;
+  rainPS.minSize=0.35;rainPS.maxSize=0.6;
+  rainPS.emitRate=5200;rainPS.blendMode=BABYLON.ParticleSystem.BLENDMODE_ADD;
+  rainPS.color1=new BABYLON.Color4(0.55,0.65,0.85,0.35);rainPS.color2=new BABYLON.Color4(0.55,0.65,0.85,0.15);
+  rainPS.colorDead=new BABYLON.Color4(0.55,0.65,0.85,0);
+
+  // post-processing: bloom + ACES + FXAA/MSAA, SSAO2, SSR
+  pipe=new BABYLON.DefaultRenderingPipeline("pipe",true,scene,[camera]);
+  pipe.samples=4;pipe.fxaaEnabled=true;
+  pipe.bloomEnabled=true;pipe.bloomThreshold=0.72;pipe.bloomWeight=0.55;
+  pipe.bloomKernel=48;pipe.bloomScale=0.6;
+  pipe.imageProcessing.toneMappingEnabled=true;
+  pipe.imageProcessing.toneMappingType=BABYLON.ImageProcessingConfiguration.TONEMAPPING_ACES;
+  pipe.imageProcessing.exposure=1.12;pipe.imageProcessing.contrast=1.06;
+  pipe.imageProcessing.vignetteEnabled=true;pipe.imageProcessing.vignetteWeight=1.6;
+  try{
+    const ssao=new BABYLON.SSAO2RenderingPipeline("ssao",scene,{ssaoRatio:0.5,blurRatio:1},[camera]);
+    ssao.radius=1.6;ssao.totalStrength=0.85;ssao.base=0.12;
+  }catch(e){console.warn("SSAO unavailable",e);}
+  try{
+    const ssr=new BABYLON.SSRRenderingPipeline("ssr",scene,[camera],false,
+      BABYLON.Constants.TEXTURETYPE_UNSIGNED_BYTE);
+    ssr.maxDistance=60;ssr.step=1.2;ssr.thickness=0.6;
+    ssr.enableAutomaticThicknessComputation=true;
+    ssr.blurDispersionStrength=0.06;ssr.reflectivityThreshold=0.02;
+  }catch(e){console.warn("SSR unavailable",e);}
+
+  applyMode("sunset");
+  // camera dolly + drag look
+  let t=0,dragX=0,dragY=0,down=false,lx=0,ly=0;
+  canvas.addEventListener("pointerdown",e=>{down=true;lx=e.clientX;ly=e.clientY;});
+  addEventListener("pointerup",()=>down=false);
+  addEventListener("pointermove",e=>{if(!down)return;
+    dragX+=(e.clientX-lx)*0.003;dragY+=(e.clientY-ly)*0.002;
+    dragY=Math.max(-0.35,Math.min(0.35,dragY));lx=e.clientX;ly=e.clientY;});
+  let fpsAcc=0,fpsN=0,fpsShown=0;
+  engine.runRenderLoop(()=>{
+    t+=engine.getDeltaTime()/1000;
+    const cx=-16+((t*1.15)%34);
+    camera.position.set(cx,2.0+Math.sin(t*0.4)*0.15,1.4);
+    camera.setTarget(new BABYLON.Vector3(
+      cx+14+Math.sin(dragX)*10,1.7-dragY*6,3.6+Math.cos(dragX)*2));
+    if(rainPS.emitter)rainPS.emitter.x=cx+8;
+    scene.render();
+    fpsAcc+=engine.getFps();fpsN++;
+    if(fpsN>=20){fpsShown=Math.min(240,Math.round(fpsAcc/fpsN))||0;fpsAcc=0;fpsN=0;
+      info.textContent=`Renderer: ${rendererName} · ${fpsShown} fps · PBR + SSR + SSAO + bloom + ${lampLights.length} đèn điểm · kéo để nhìn quanh`;}
+  });
+  addEventListener("resize",()=>engine.resize());
+  window.__PROTO_SCENE__=scene;window.__PROTO_READY__=true;
+  window.__PROTO_RENDERER__=rendererName;
+}
+
+function shaftMaterial(scene,alpha){
+  const m=new BABYLON.ShaderMaterial("shaft",scene,
+    {vertexSource:`attribute vec3 position;attribute vec3 normal;attribute vec2 uv;uniform mat4 world;uniform mat4 viewProjection;varying vec2 vUV;varying vec3 vN;varying vec3 vW;
+      void main(){vUV=uv;vN=normal;
+      vec4 wp=world*vec4(position,1.0);vW=wp.xyz;
+      gl_Position=viewProjection*wp;}`,
+     fragmentSource:`varying vec2 vUV;varying vec3 vN;varying vec3 vW;
+      uniform float uAlpha;uniform vec3 uColor;
+      void main(){float a=pow(vUV.y,1.8)*uAlpha;
+      gl_FragColor=vec4(uColor,a);}`},
+    {attributes:["position","normal","uv"],uniforms:["uAlpha","uColor"],
+     needAlphaBlending:true});
+  m.setFloat("uAlpha",alpha);
+  m.setColor3("uColor",new BABYLON.Color3(1,0.72,0.4));
+  m.alphaMode=BABYLON.Engine.ALPHA_ADD;
+  m.backFaceCulling=false;m.disableDepthWrite=true;m.fogEnabled=false;
+  return m;
+}
+
+function applyMode(mode){
+  state.mode=mode;
+  document.getElementById("bSun").classList.toggle("on",mode==="sunset");
+  document.getElementById("bDay").classList.toggle("on",mode==="day");
+  if(mode==="sunset"){
+    skyMat.setColor3("top",new BABYLON.Color3(0.16,0.22,0.45));
+    skyMat.setColor3("mid",new BABYLON.Color3(1.05,0.45,0.18));
+    skyMat.setColor3("bot",new BABYLON.Color3(0.45,0.26,0.20));
+    skyMat.setVector3("sunDir",new BABYLON.Vector3(0.85,0.14,-0.30));
+    skyMat.setColor3("sunCol",new BABYLON.Color3(1,0.55,0.25));
+    sun.diffuse=new BABYLON.Color3(1,0.62,0.34);sun.intensity=2.6;
+    sun.direction=new BABYLON.Vector3(-0.82,-0.28,0.30);
+    hemi.intensity=0.42;hemi.diffuse=new BABYLON.Color3(0.72,0.58,0.62);
+    scene.fogColor=new BABYLON.Color3(0.86,0.53,0.35);scene.fogDensity=0.008;
+    scene.environmentIntensity=0.5;
+    lampLights.forEach(l=>l.intensity=l.range>12?26:14);
+    shafts.forEach(s=>s.isVisible=true);
+    pipe.imageProcessing.exposure=1.28;
+  }else{
+    skyMat.setColor3("top",new BABYLON.Color3(0.30,0.52,0.86));
+    skyMat.setColor3("mid",new BABYLON.Color3(0.72,0.82,0.94));
+    skyMat.setColor3("bot",new BABYLON.Color3(0.85,0.86,0.84));
+    skyMat.setVector3("sunDir",new BABYLON.Vector3(-0.4,0.75,-0.3));
+    skyMat.setColor3("sunCol",new BABYLON.Color3(1,0.95,0.85));
+    sun.diffuse=new BABYLON.Color3(1,0.94,0.85);sun.intensity=3.1;
+    sun.direction=new BABYLON.Vector3(0.42,-0.85,0.30);
+    hemi.intensity=0.55;hemi.diffuse=new BABYLON.Color3(0.75,0.83,0.95);
+    scene.fogColor=new BABYLON.Color3(0.82,0.85,0.88);scene.fogDensity=0.007;
+    scene.environmentIntensity=0.75;
+    lampLights.forEach(l=>l.intensity=2);
+    shafts.forEach(s=>s.isVisible=false);
+    pipe.imageProcessing.exposure=1.0;
+  }
+  if(state.rain)applyRain(true);
+}
+function applyRain(on){
+  state.rain=on;
+  document.getElementById("bRain").classList.toggle("on",on);
+  if(on){rainPS.start();roadMat.roughness=0.55;roadMat.environmentIntensity=1.25;
+    scene.fogDensity=0.016;sun.intensity*=0.45;}
+  else{rainPS.stop();roadMat.roughness=1;roadMat.environmentIntensity=0.9;
+    applyMode(state.mode);}
+}
+document.getElementById("bSun").onclick=()=>applyMode("sunset");
+document.getElementById("bDay").onclick=()=>applyMode("day");
+document.getElementById("bRain").onclick=()=>applyRain(!state.rain);
+// QA hooks for screenshot bench
+window.__PROTO_SET__=(mode,rain)=>{applyMode(mode);applyRain(!!rain);};
+build().catch(e=>{info.textContent="Lỗi khởi tạo: "+e.message;console.error(e);});
+</script>
+</body>
+</html>
