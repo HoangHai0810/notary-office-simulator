@@ -27,128 +27,36 @@
 </div>
 <script>
 "use strict";
-// ---------- procedural texture helpers (canvas) ----------
 function makeCanvas(w,h){const c=document.createElement("canvas");c.width=w;c.height=h;return c;}
-function noiseGrid(n,rng){const g=new Float32Array((n+1)*(n+1));for(let i=0;i<g.length;i++)g[i]=rng();
-  for(let x=0;x<=n;x++){g[x+n*(n+1)]=g[x];}for(let y=0;y<=n;y++){g[n+y*(n+1)]=g[y*(n+1)];}return g;}
-function vnoise(g,n,u,v){const x=u*n,y=v*n,xi=Math.floor(x)%n,yi=Math.floor(y)%n;
-  let xf=x-Math.floor(x),yf=y-Math.floor(y);xf=xf*xf*(3-2*xf);yf=yf*yf*(3-2*yf);
-  const a=g[xi+yi*(n+1)],b=g[xi+1+yi*(n+1)],c=g[xi+(yi+1)*(n+1)],d=g[xi+1+(yi+1)*(n+1)];
-  return a+(b-a)*xf+(c-a)*yf+(a-b-c+d)*xf*yf;}
 function mulberry(seed){let s=seed>>>0;return()=>{s=(s+0x6D2B79F5)>>>0;let t=s;t=Math.imul(t^t>>>15,t|1);
   t^=t+Math.imul(t^t>>>7,t|61);return((t^t>>>14)>>>0)/4294967296;};}
-function texFromCanvas(scene,canvas,repeatU,repeatV){
-  const t=new BABYLON.DynamicTexture("dt",{width:canvas.width,height:canvas.height},scene,false);
+function texFromCanvas(scene,canvas){
+  const t=new BABYLON.DynamicTexture("dt",{width:canvas.width,height:canvas.height},scene,true);
   t.getContext().drawImage(canvas,0,0);t.update();
+  t.wrapU=t.wrapV=BABYLON.Texture.WRAP_ADDRESSMODE;return t;}
+function fileTex(scene,path,u,v){
+  const t=new BABYLON.Texture(path,scene);
   t.wrapU=t.wrapV=BABYLON.Texture.WRAP_ADDRESSMODE;
-  if(repeatU){t.uScale=repeatU;t.vScale=repeatV||repeatU;}
-  return t;}
-
-// Asphalt: shared height field -> albedo + normal + roughness/metallic(ORM-style G=rough,B=metal)
-function asphaltMaps(scene){
-  const W=512,H=256,rng=mulberry(1234);
-  const layers=[[4,.5],[8,.28],[16,.16],[32,.10],[64,.06]].map(([n,a])=>[noiseGrid(n,rng),n,a]);
-  const height=new Float32Array(W*H),wet=new Float32Array(W*H);
-  const wetG=noiseGrid(6,rng),patchG=noiseGrid(4,rng);
-  const potholes=[[0.18,0.62,0.055],[0.55,0.30,0.04],[0.78,0.70,0.065],[0.38,0.82,0.035]];
-  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
-    const u=x/W,v=y/H;let h=0;
-    for(const[g,n,a]of layers)h+=vnoise(g,n,u,v)*a;
-    wet[y*W+x]=Math.max(0,vnoise(wetG,6,u,v)-0.52)*2.2;
-    for(const[px,py,pr]of potholes){
-      let dx=Math.abs(u-px);dx=Math.min(dx,1-dx);const dy=(v-py)*0.5;
-      const d=Math.sqrt(dx*dx+dy*dy);
-      if(d<pr)h-=0.55*(0.5+0.5*Math.cos(d/pr*Math.PI));
-    }
-    height[y*W+x]=h;
-  }
-  const alb=makeCanvas(W,H),nor=makeCanvas(W,H),orm=makeCanvas(W,H);
-  const ai=alb.getContext("2d").createImageData(W,H),
-        ni=nor.getContext("2d").createImageData(W,H),
-        oi=orm.getContext("2d").createImageData(W,H);
-  const patchAt=(u,v)=>vnoise(patchG,4,u,v);
-  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
-    const i=y*W+x,u=x/W,v=y/H,h=height[i],w=Math.min(1,wet[i]);
-    const grain=(rng()-0.5)*0.16;
-    let tone=0.20+h*0.16+grain;                       // asphalt body
-    if(patchAt(u,v)>0.72)tone*=0.82;                  // repair patch
-    tone*=1-w*0.45;                                   // wet = darker
-    const speckle=rng();
-    let r=tone,g=tone*1.02,b=tone*1.10;
-    if(speckle>0.985){r=g=b=tone+0.35;}              // light aggregate
-    if(speckle<0.012){r=g=b=tone*0.4;}                // dark pits
-    // worn centre dashes (v near 0.5)
-    const dash=(Math.abs(v-0.5)<0.018)&&((u*6)%1<0.55);
-    if(dash){const m=0.75-grain;r=g=b=m*(1-w*0.3);}
-    ai.data.set([r*255,g*255,b*255,255],i*4);
-    const hx=height[y*W+((x+1)%W)]-height[y*W+((x-1+W)%W)];
-    const hy=height[((y+1)%H)*W+x]-height[((y-1+H)%H)*W+x];
-    const s=2.6,nx=-hx*s,ny=hy*s,nz=1,il=1/Math.hypot(nx,ny,nz);
-    ni.data.set([(nx*il*0.5+0.5)*255,(ny*il*0.5+0.5)*255,(nz*il*0.5+0.5)*255,255],i*4);
-    let rough=0.95-w*0.65;                            // wet 0.30 / dry 0.95
-    if(patchAt(u,v)>0.72)rough=Math.min(rough,0.55);
-    if(dash)rough=Math.max(rough,0.8);
-    oi.data.set([255,rough*255,0,255],i*4);           // G=roughness B=metallic
-  }
-  alb.getContext("2d").putImageData(ai,0,0);
-  nor.getContext("2d").putImageData(ni,0,0);
-  orm.getContext("2d").putImageData(oi,0,0);
-  return{alb:texFromCanvas(scene,alb,10,1),nor:texFromCanvas(scene,nor,10,1),orm:texFromCanvas(scene,orm,10,1)};
-}
-
-function sidewalkMaps(scene){
-  const W=256,H=256,rng=mulberry(77);
-  const alb=makeCanvas(W,H),nor=makeCanvas(W,H);
-  const ctx=alb.getContext("2d"),nctx=nor.getContext("2d");
-  ctx.fillStyle="#9aa0a6";ctx.fillRect(0,0,W,H);
-  const img=ctx.getImageData(0,0,W,H),nimg=nctx.createImageData(W,H);
-  const g1=noiseGrid(16,rng),g2=noiseGrid(64,rng);
-  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
-    const i=(y*W+x)*4,u=x/W,v=y/H;
-    let tone=0.60+vnoise(g1,16,u,v)*0.10+vnoise(g2,64,u,v)*0.06+(rng()-0.5)*0.05;
-    const joint=(x%64<2)||(y%64<2);
-    if(joint)tone*=0.72;
-    img.data.set([tone*255,tone*255,tone*1.03*255,255],i);
-    const e=joint?0.35:0.5;
-    nimg.data.set([128,128,e*255,255],i);
-  }
-  ctx.putImageData(img,0,0);nctx.putImageData(nimg,0,0);
-  return{alb:texFromCanvas(scene,alb,22,2),nor:texFromCanvas(scene,nor,22,2)};
-}
-
-// Building facade: albedo + emissive windows
-function facadeMaps(scene,seed,base,cols,rows,litRatio){
-  const W=256,H=512,rng=mulberry(seed);
-  const alb=makeCanvas(W,H),emi=makeCanvas(W,H);
-  const ctx=alb.getContext("2d"),ectx=emi.getContext("2d");
-  ctx.fillStyle=base;ctx.fillRect(0,0,W,H);
-  ectx.fillStyle="#000";ectx.fillRect(0,0,W,H);
-  // grime streaks
-  for(let i=0;i<900;i++){ctx.fillStyle=`rgba(0,0,0,${rng()*0.08})`;
-    ctx.fillRect(rng()*W,rng()*H,2+rng()*8,6+rng()*40);}
-  const cw=W/cols,ch=H/rows;
-  for(let r=0;r<rows;r++)for(let c=0;c<cols;c++){
-    const x=c*cw+cw*0.22,y=r*ch+ch*0.18,w=cw*0.56,h=ch*0.62;
-    const lit=rng()<litRatio;
-    ctx.fillStyle=lit?"#ffd9a0":"#2c3540";ctx.fillRect(x,y,w,h);
-    ctx.fillStyle="rgba(255,255,255,0.18)";ctx.fillRect(x,y,w,3);
-    ctx.strokeStyle="rgba(0,0,0,0.45)";ctx.strokeRect(x,y,w,h);
-    if(lit){ectx.fillStyle=rng()<0.7?"#ffb35c":"#cfe6ff";ectx.fillRect(x,y,w,h);}
-  }
-  return{alb:texFromCanvas(scene,alb),emi:texFromCanvas(scene,emi)};
-}
-
+  if(u){t.uScale=u;t.vScale=v||u;}return t;}
 function signTexture(scene,text,bg,fg){
   const c=makeCanvas(512,96),ctx=c.getContext("2d");
   ctx.fillStyle=bg;ctx.fillRect(0,0,512,96);
   ctx.fillStyle=fg;ctx.font="bold 52px system-ui,sans-serif";
-  ctx.textAlign="center";ctx.textBaseline="middle";
-  ctx.fillText(text,256,52);
-  return texFromCanvas(scene,c);
-}
-</script>
-<script>
-// ---------- main ----------
+  ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(text,256,52);
+  return texFromCanvas(scene,c);}
+// foliage alpha card: clusters of leaf ellipses, transparent bg
+function foliageTexture(scene){
+  const S=256,c=makeCanvas(S,S),ctx=c.getContext("2d"),rng=mulberry(42);
+  for(let i=0;i<900;i++){
+    const a=rng()*Math.PI*2,r=Math.pow(rng(),0.6)*S*0.46;
+    const x=S/2+Math.cos(a)*r,y=S/2+Math.sin(a)*r*0.92;
+    const g=70+rng()*110,red=rng()<0.16;
+    ctx.fillStyle=red?`rgba(${150+rng()*70|0},${50+rng()*40|0},30,0.95)`
+                     :`rgba(${30+rng()*40|0},${g|0},${25+rng()*35|0},0.95)`;
+    ctx.beginPath();ctx.ellipse(x,y,3+rng()*7,2+rng()*4,rng()*3,0,7);ctx.fill();
+  }
+  const t=texFromCanvas(scene,c);t.hasAlpha=true;return t;}
+
 const canvas=document.getElementById("c");
 const info=document.getElementById("info");
 let engine,rendererName="WebGL2";
@@ -162,48 +70,68 @@ async function makeEngine(){
   return new BABYLON.Engine(canvas,true,{preserveDrawingBuffer:true});
 }
 const state={mode:"sunset",rain:false};
-let scene,camera,sun,hemi,roadMat,skyMat,shafts=[],lampLights=[],rainPS,pipe;
+let scene,camera,sun,hemi,roadMat,skyMat,shafts=[],lampLights=[],rainPS,pipe,movers=[];
 
 function pbr(scene,name,opts){
   const m=new BABYLON.PBRMaterial(name,scene);
-  m.maxSimultaneousLights=6;
-  Object.assign(m,opts||{});
-  return m;
-}
+  m.maxSimultaneousLights=6;Object.assign(m,opts||{});return m;}
 function box(scene,name,w,h,d,x,y,z,mat,parent){
   const b=BABYLON.MeshBuilder.CreateBox(name,{width:w,height:h,depth:d},scene);
   b.position.set(x,y,z);if(mat)b.material=mat;if(parent)b.parent=parent;
-  b.receiveShadows=true;return b;
-}
-
+  b.receiveShadows=true;return b;}
+function pbrSet(scene,name,set,u,v,extra){
+  return pbr(scene,name,Object.assign({
+    albedoTexture:fileTex(scene,`tex/${set}_diff.jpg`,u,v),
+    bumpTexture:fileTex(scene,`tex/${set}_nor_gl.jpg`,u,v),
+    metallicTexture:fileTex(scene,`tex/${set}_rough.jpg`,u,v),
+    useRoughnessFromMetallicTextureGreen:true,
+    useMetallnessFromMetallicTextureBlue:true,
+    metallic:0,roughness:1},extra||{}));}
+</script>
+<script>
+// ---------- main scene ----------
 async function build(){
   engine=await makeEngine();
   scene=new BABYLON.Scene(engine);
-  scene.fogMode=BABYLON.Scene.FOGMODE_EXP2;
-  scene.fogDensity=0.011;
+  scene.fogMode=BABYLON.Scene.FOGMODE_EXP2;scene.fogDensity=0.008;
   camera=new BABYLON.FreeCamera("cam",new BABYLON.Vector3(-14,2.0,0),scene);
   camera.minZ=0.1;camera.fov=1.05;
-  // HDRI image-based lighting (real prefiltered env)
   try{
     scene.environmentTexture=BABYLON.CubeTexture.CreateFromPrefilteredData(
       "environmentSpecular.env",scene);
-    scene.environmentIntensity=0.55;
+    scene.environmentIntensity=0.5;
   }catch(e){console.warn("env failed",e);}
   hemi=new BABYLON.HemisphericLight("hemi",new BABYLON.Vector3(0,1,0),scene);
-  hemi.intensity=0.35;
-  sun=new BABYLON.DirectionalLight("sun",new BABYLON.Vector3(0.55,-0.42,0.35),scene);
-  sun.position=new BABYLON.Vector3(-30,26,-18);
+  hemi.intensity=0.42;
+  sun=new BABYLON.DirectionalLight("sun",new BABYLON.Vector3(-0.82,-0.28,0.30),scene);
+  sun.position=new BABYLON.Vector3(40,16,-14);
   sun.intensity=2.6;sun.diffuse=new BABYLON.Color3(1,0.62,0.34);
-  const shadow=new BABYLON.ShadowGenerator(2048,sun);
+  sun.shadowMinZ=1;sun.shadowMaxZ=120;
+  let shadow;
+  try{
+    shadow=new BABYLON.CascadedShadowGenerator(2048,sun);
+    shadow.numCascades=3;shadow.lambda=0.7;shadow.cascadeBlendPercentage=0.1;
+    shadow.shadowMaxZ=90;shadow.autoCalcDepthBounds=true;
+  }catch(e){shadow=new BABYLON.ShadowGenerator(2048,sun);}
   shadow.usePercentageCloserFiltering=true;
   shadow.filteringQuality=BABYLON.ShadowGenerator.QUALITY_HIGH;
   shadow.bias=0.0004;shadow.normalBias=0.02;
-  scene._shadow=shadow;
 
-  // sky dome (gradient shader)
+  // clustered lights container (Babylon 9) with plain fallback
+  let cluster=null;
+  try{cluster=new BABYLON.ClusteredLightContainer("cluster",[],scene);}catch(e){}
+  function addPoint(pos,color,intensity,range){
+    const pl=new BABYLON.PointLight("pl",pos,scene);
+    pl.diffuse=color;pl.intensity=intensity;pl.range=range;
+    if(cluster){try{cluster.addLight(pl);}catch(e){}}
+    lampLights.push(pl);return pl;}
+
+  // sky dome
   skyMat=new BABYLON.ShaderMaterial("sky",scene,
-    {vertexSource:`attribute vec3 position;uniform mat4 worldViewProjection;varying vec3 vP;void main(){vP=position;gl_Position=worldViewProjection*vec4(position,1.0);}`,
-     fragmentSource:`varying vec3 vP;uniform vec3 top;uniform vec3 mid;uniform vec3 bot;uniform vec3 sunDir;uniform vec3 sunCol;
+    {vertexSource:`attribute vec3 position;uniform mat4 worldViewProjection;varying vec3 vP;
+      void main(){vP=position;gl_Position=worldViewProjection*vec4(position,1.0);}`,
+     fragmentSource:`varying vec3 vP;uniform vec3 top;uniform vec3 mid;uniform vec3 bot;
+      uniform vec3 sunDir;uniform vec3 sunCol;
       void main(){vec3 d=normalize(vP);float h=clamp(d.y,-0.1,1.0);
       vec3 col=mix(bot,mid,smoothstep(0.0,0.18,h));col=mix(col,top,smoothstep(0.15,0.65,h));
       float s=max(dot(d,normalize(sunDir)),0.0);
@@ -211,151 +139,302 @@ async function build(){
       gl_FragColor=vec4(col,1.0);}`},
     {attributes:["position"],uniforms:["top","mid","bot","sunDir","sunCol"]});
   skyMat.backFaceCulling=false;skyMat.disableDepthWrite=true;skyMat.fogEnabled=false;
-  const sky=BABYLON.MeshBuilder.CreateSphere("sky",{diameter:420,segments:24,sideOrientation:BABYLON.Mesh.BACKSIDE},scene);
+  const sky=BABYLON.MeshBuilder.CreateSphere("sky",
+    {diameter:420,segments:24,sideOrientation:BABYLON.Mesh.BACKSIDE},scene);
   sky.material=skyMat;sky.isPickable=false;
 
-  // road (PBR + SSR target)
-  const am=asphaltMaps(scene);
-  roadMat=pbr(scene,"road",{albedoTexture:am.alb,bumpTexture:am.nor,metallicTexture:am.orm,
-    useRoughnessFromMetallicTextureGreen:true,useMetallnessFromMetallicTextureBlue:true,
-    metallic:0,roughness:1,environmentIntensity:0.9});
-  roadMat.bumpTexture.level=0.9;
+  // road: real CC0 asphalt PBR (Poly Haven asphalt_02)
+  roadMat=pbrSet(scene,"road","asphalt_02",16,1.4,{environmentIntensity:0.9});
+  roadMat.bumpTexture.level=0.8;
   const road=BABYLON.MeshBuilder.CreateGround("road",{width:90,height:7.2},scene);
   road.position.set(0,0,3.6);road.material=roadMat;road.receiveShadows=true;
-  // sidewalks
-  const sm=sidewalkMaps(scene);
-  const walkMat=pbr(scene,"walk",{albedoTexture:sm.alb,bumpTexture:sm.nor,metallic:0,roughness:0.92});
-  for(const z of[-1.9,9.1]){
-    const w=box(scene,"walk",90,0.24,3.8,0,0.12,z,walkMat);
-    w.receiveShadows=true;
+  // centre dashes + zebra (thin emissive-ish paint planes)
+  const paintMat=pbr(scene,"paintLine",{albedoColor:new BABYLON.Color3(0.82,0.80,0.72),
+    metallic:0,roughness:0.85});
+  const dash=BABYLON.MeshBuilder.CreatePlane("dash",{width:2.2,height:0.16},scene);
+  dash.rotation.x=Math.PI/2;dash.material=paintMat;dash.alwaysSelectAsActiveMesh=true;
+  for(let x=-43;x<44;x+=4.4)
+    dash.thinInstanceAdd(BABYLON.Matrix.Translation(x,0.012,3.6));
+  const zebra=BABYLON.MeshBuilder.CreatePlane("zebra",{width:0.55,height:6.4},scene);
+  zebra.rotation.x=Math.PI/2;zebra.material=paintMat;zebra.alwaysSelectAsActiveMesh=true;
+  for(let i=0;i<7;i++)
+    zebra.thinInstanceAdd(BABYLON.Matrix.Translation(-12+i*0.95,0.013,3.6));
+  // puddles: dark glossy discs (SSR/env reflection anchors)
+  const puddleMat=pbr(scene,"puddle",{albedoColor:new BABYLON.Color3(0.05,0.06,0.08),
+    metallic:0,roughness:0.05,environmentIntensity:1.6});
+  const puddle=BABYLON.MeshBuilder.CreateDisc("puddle",{radius:1,tessellation:24},scene);
+  puddle.rotation.x=Math.PI/2;puddle.material=puddleMat;puddle.alwaysSelectAsActiveMesh=true;
+  const prng=mulberry(5);
+  for(let i=0;i<26;i++){
+    const s=0.5+prng()*1.6;
+    puddle.thinInstanceAdd(BABYLON.Matrix.Compose(
+      new BABYLON.Vector3(s,1,s*(0.5+prng()*0.5)),
+      BABYLON.Quaternion.Identity(),
+      new BABYLON.Vector3(-42+prng()*84,0.008,0.6+prng()*6)));
   }
-  // kerb stones (instanced)
-  const kerbMat=pbr(scene,"kerb",{albedoColor:new BABYLON.Color3(0.42,0.42,0.44),metallic:0,roughness:0.9});
+  // sidewalks: CC0 concrete pavement
+  const walkMat=pbrSet(scene,"walk","concrete_pavement_02",30,1.6,{});
+  for(const z of[-1.9,9.1])box(scene,"walk",90,0.24,3.8,0,0.12,z,walkMat);
+  const kerbMat=pbr(scene,"kerb",{albedoColor:new BABYLON.Color3(0.42,0.42,0.44),
+    metallic:0,roughness:0.9});
   const kerb=BABYLON.MeshBuilder.CreateBox("kerb",{width:0.9,height:0.26,depth:0.24},scene);
-  kerb.material=kerbMat;kerb.isVisible=false;
-  const km=[];
-  for(let x=-44;x<44;x+=0.92){km.push([x,0.13,0.12]);km.push([x,0.13,7.08]);}
-  kerb.alwaysSelectAsActiveMesh=true;
-  for(const[x,y,z]of km)kerb.thinInstanceAdd(BABYLON.Matrix.Translation(x,y,z));
+  kerb.material=kerbMat;kerb.isVisible=false;kerb.alwaysSelectAsActiveMesh=true;
+  for(let x=-44;x<44;x+=0.92){
+    kerb.thinInstanceAdd(BABYLON.Matrix.Translation(x,0.13,0.12));
+    kerb.thinInstanceAdd(BABYLON.Matrix.Translation(x,0.13,7.08));}
 
-  // buildings both sides with lit windows + shopfronts
+  // window material: interior-parallax shader (fake room behind glass)
+  const winMat=new BABYLON.ShaderMaterial("win",scene,
+    {vertexSource:`attribute vec3 position;attribute vec2 uv;attribute float lit;
+      uniform mat4 worldViewProjection;uniform mat4 world;uniform mat4 view;uniform mat4 projection;
+      varying vec2 vUV;varying vec3 vW;varying float vLit;
+      #ifdef INSTANCES
+      attribute vec4 world0;attribute vec4 world1;attribute vec4 world2;attribute vec4 world3;
+      #endif
+      void main(){vUV=uv;vLit=lit;
+      mat4 wm=world;
+      #ifdef INSTANCES
+      wm=mat4(world0,world1,world2,world3);
+      #endif
+      vec4 wp=wm*vec4(position,1.0);vW=wp.xyz;
+      gl_Position=worldViewProjection*vec4(position,1.0);
+      #ifdef INSTANCES
+      gl_Position=projection*view*wp;
+      #endif
+      }`,
+     fragmentSource:`varying vec2 vUV;varying vec3 vW;varying float vLit;
+      uniform vec3 camPos;uniform float uWarm;
+      float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+      void main(){
+        vec2 uv=vUV;
+        vec3 V=normalize(camPos-vW);
+        // interior room: back wall offset by view angle (parallax)
+        vec2 room=uv+vec2(V.x,V.y)*0.22*(0.5-abs(uv.x-0.5));
+        float frame=step(uv.x,0.06)+step(0.94,uv.x)+step(uv.y,0.05)+step(0.95,uv.y)
+                   +step(abs(uv.x-0.5),0.02);
+        vec3 glass=mix(vec3(0.10,0.13,0.18),vec3(0.35,0.42,0.52),pow(uv.y,2.0)*0.6);
+        vec3 col=glass;
+        if(vLit>0.5){
+          vec3 wall=mix(vec3(0.55,0.38,0.22),vec3(0.85,0.62,0.38),room.y);
+          // furniture silhouettes + ceiling lamp glow
+          float furn=step(room.y,0.32+0.1*hash(floor(room*vec2(3.0,1.0))));
+          wall=mix(wall,vec3(0.25,0.16,0.10),furn*0.8);
+          float lamp=exp(-pow(distance(room,vec2(0.5,0.82))*3.2,2.0));
+          wall+=vec3(1.0,0.72,0.38)*lamp*1.4;
+          col=wall*uWarm;
+        }
+        col=mix(col,vec3(0.16,0.15,0.14),clamp(frame,0.0,1.0));
+        gl_FragColor=vec4(col,1.0);
+      }`},
+    {attributes:["position","uv","lit"],
+     uniforms:["worldViewProjection","world","view","projection","camPos","uWarm"]});
+  winMat.fogEnabled=true;
+  const winPlane=BABYLON.MeshBuilder.CreatePlane("win",{width:1.15,height:1.55},scene);
+  winPlane.material=winMat;winPlane.alwaysSelectAsActiveMesh=true;
+  const litBuf=[];const winMats=[];
+
+  // buildings: CC0 plaster walls + parallax windows + shopfronts + AC units
+  const wallMats=[
+    pbrSet(scene,"wallA","beige_wall_001",3,3,{}),
+    pbrSet(scene,"wallB","painted_plaster_wall",3,3,{})];
   const shopNames=[["VĂN PHÒNG CÔNG CHỨNG","#7a1f1f","#ffe9c4"],["CÀ PHÊ SÁNG","#14532d","#eaffea"],
     ["NHÀ SÁCH","#1e3a5f","#dbeafe"],["PHỞ HÀ NỘI","#8a2b12","#fff3e0"],
     ["TIỆM BÁNH","#6d28d9","#f3e8ff"],["ĐIỆN THOẠI","#0f4c5c","#e0f7fa"]];
-  const rng=mulberry(9);
-  let shopIdx=0;
+  const rng=mulberry(9);let shopIdx=0;
+  const acMat=pbr(scene,"ac",{albedoColor:new BABYLON.Color3(0.72,0.73,0.74),
+    metallic:0.3,roughness:0.6});
+  const ac=BABYLON.MeshBuilder.CreateBox("ac",{width:0.8,height:0.55,depth:0.28},scene);
+  ac.material=acMat;ac.alwaysSelectAsActiveMesh=true;
   for(const side of[-1,1]){
     let x=-42;
     while(x<42){
       const w=7+rng()*6,h=9+rng()*13,d=6;
-      const base=["#8d8578","#7d7a72","#96897a","#6f7a80","#a08b74"][Math.floor(rng()*5)];
-      const fm=facadeMaps(scene,Math.floor(rng()*1e6),base,Math.max(3,Math.round(w/1.8)),
-        Math.max(4,Math.round(h/2.6)),0.42);
-      const m=pbr(scene,"facade",{albedoTexture:fm.alb,emissiveTexture:fm.emi,
-        emissiveColor:new BABYLON.Color3(1,1,1),metallic:0,roughness:0.94});
       const z=side<0?-6.8:14.0;
-      const b=box(scene,"bld",w,h,d,x+w/2,h/2,z,m);
+      const b=box(scene,"bld",w,h,d,x+w/2,h/2,z,wallMats[Math.floor(rng()*2)]);
       shadow.addShadowCaster(b);
-      // shopfront: glass + sign + awning
-      const fz=side<0?-3.72:10.92;
-      const glass=pbr(scene,"glass",{albedoColor:new BABYLON.Color3(0.16,0.14,0.11),emissiveColor:new BABYLON.Color3(0.15,0.09,0.04),
+      // window grid on street facade
+      const fz=side<0?-3.78:10.98;
+      const cols=Math.max(3,Math.round(w/1.9)),rows=Math.max(3,Math.floor((h-3.6)/2.7));
+      for(let r=0;r<rows;r++)for(let c=0;c<cols;c++){
+        const wx=x+ (c+0.5)*(w/cols), wy=4.6+r*2.7;
+        if(wy>h-1)continue;
+        const m=BABYLON.Matrix.Compose(BABYLON.Vector3.One(),
+          BABYLON.Quaternion.RotationYawPitchRoll(side>0?Math.PI:0,0,0),
+          new BABYLON.Vector3(wx,wy,fz+(side<0?0.03:-0.03)));
+        winMats.push(m);litBuf.push(rng()<0.45?1:0);
+        if(rng()<0.3)ac.thinInstanceAdd(BABYLON.Matrix.Translation(
+          wx+0.8,wy-1.15,fz+(side<0?0.18:-0.18)));
+      }
+      // shopfront glass + sign + awning + hanging sign
+      const sfz=side<0?-3.72:10.92;
+      const glass=pbr(scene,"glass",{albedoColor:new BABYLON.Color3(0.16,0.14,0.11),
+        emissiveColor:new BABYLON.Color3(0.15,0.09,0.04),
         metallic:0.1,roughness:0.08,environmentIntensity:1.4});
-      box(scene,"shop",w*0.86,2.9,0.12,x+w/2,1.45,fz,glass);
+      box(scene,"shop",w*0.86,2.9,0.12,x+w/2,1.45,sfz,glass);
       const[name,bg,fg]=shopNames[shopIdx++%shopNames.length];
       const signMat=pbr(scene,"sign",{albedoTexture:signTexture(scene,name,bg,fg),
-        emissiveTexture:signTexture(scene,name,bg,fg),emissiveColor:new BABYLON.Color3(0.85,0.85,0.85),
-        metallic:0,roughness:0.6});
-      const sign=BABYLON.MeshBuilder.CreatePlane("sign",{width:Math.min(w*0.8,6.4),height:0.85},scene);
-      sign.position.set(x+w/2,3.35,fz+(side<0?0.08:-0.08));sign.material=signMat;
+        emissiveTexture:signTexture(scene,name,bg,fg),
+        emissiveColor:new BABYLON.Color3(0.85,0.85,0.85),metallic:0,roughness:0.6});
+      const sign=BABYLON.MeshBuilder.CreatePlane("sign",
+        {width:Math.min(w*0.8,6.4),height:0.85},scene);
+      sign.position.set(x+w/2,3.35,sfz+(side<0?0.08:-0.08));sign.material=signMat;
       if(side>0)sign.rotation.y=Math.PI;
-      const awnMat=pbr(scene,"awn",{albedoColor:new BABYLON.Color3(0.55,0.25,0.16),metallic:0,roughness:0.85});
-      const awn=box(scene,"awn",w*0.86,0.08,1.5,x+w/2,2.95,fz+(side<0?0.75:-0.75),awnMat);
+      const hang=BABYLON.MeshBuilder.CreatePlane("hang",{width:1.5,height:0.5},scene);
+      hang.position.set(x+0.6,2.9,sfz+(side<0?0.85:-0.85));
+      hang.rotation.y=Math.PI/2;hang.material=signMat;
+      const awnMat=pbr(scene,"awn",{albedoColor:new BABYLON.Color3(0.55,0.25,0.16),
+        metallic:0,roughness:0.85});
+      const awn=box(scene,"awn",w*0.86,0.08,1.5,x+w/2,2.95,sfz+(side<0?0.75:-0.75),awnMat);
       awn.rotation.x=side<0?0.32:-0.32;shadow.addShadowCaster(awn);
-      // warm interior light spilling out
-      const pl=new BABYLON.PointLight("shopLight",new BABYLON.Vector3(x+w/2,2.4,fz+(side<0?1.1:-1.1)),scene);
-      pl.diffuse=new BABYLON.Color3(1,0.72,0.42);pl.intensity=14;pl.range=9;
-      lampLights.push(pl);
+      addPoint(new BABYLON.Vector3(x+w/2,2.4,sfz+(side<0?1.1:-1.1)),
+        new BABYLON.Color3(1,0.72,0.42),14,9);
       x+=w+0.4;
     }
   }
+  for(const m of winMats)winPlane.thinInstanceAdd(m);
+  winPlane.thinInstanceSetBuffer("lit",new Float32Array(litBuf),1);
+  // distant skyline silhouettes at both street ends
+  const skylineMat=pbr(scene,"skyline",{albedoColor:new BABYLON.Color3(0.32,0.30,0.36),
+    metallic:0,roughness:1});
+  const srng=mulberry(31);
+  for(const ex of[-58,58])for(let i=0;i<14;i++){
+    const bh=14+srng()*26;
+    box(scene,"skyline",6+srng()*7,bh,6,ex+(srng()-0.5)*10,bh/2,-14+i*2.6+srng()*2,skylineMat);
+  }
 
-  // trees: instanced trunks + foliage blobs with backlit emissive tint
-  const trunkMat=pbr(scene,"trunk",{albedoColor:new BABYLON.Color3(0.23,0.15,0.10),metallic:0,roughness:1});
-  const leafMat=pbr(scene,"leaf",{albedoColor:new BABYLON.Color3(0.16,0.34,0.13),metallic:0,roughness:0.9,
-    emissiveColor:new BABYLON.Color3(0.05,0.10,0.02)});
-  const trunk=BABYLON.MeshBuilder.CreateCylinder("trunk",{height:3.4,diameterTop:0.22,diameterBottom:0.4},scene);
-  trunk.material=trunkMat;
-  const blob=BABYLON.MeshBuilder.CreateIcoSphere("blob",{radius:1.55,subdivisions:2,flat:true},scene);
-  blob.material=leafMat;
+  // trees: trunk + alpha-card foliage (crossed planes, instanced)
+  const trunkMat=pbr(scene,"trunk",{albedoColor:new BABYLON.Color3(0.23,0.15,0.10),
+    metallic:0,roughness:1});
+  const leafTex=foliageTexture(scene);
+  const leafMat=pbr(scene,"leaf",{albedoTexture:leafTex,metallic:0,roughness:0.95,
+    emissiveColor:new BABYLON.Color3(0.04,0.07,0.02)});
+  leafMat.albedoTexture.hasAlpha=true;
+  leafMat.useAlphaFromAlbedoTexture=true;
+  leafMat.alphaCutOff=0.35;leafMat.backFaceCulling=false;
+  const trunk=BABYLON.MeshBuilder.CreateCylinder("trunk",
+    {height:3.2,diameterTop:0.2,diameterBottom:0.38},scene);
+  trunk.material=trunkMat;trunk.alwaysSelectAsActiveMesh=true;
+  const card=BABYLON.MeshBuilder.CreatePlane("card",{width:3.6,height:3.4},scene);
+  card.material=leafMat;card.alwaysSelectAsActiveMesh=true;
   const treeX=[-30,-21,-12,-3,6,15,24,33];
-  const tm=[],bm=[];
   for(const x of treeX)for(const z of[-2.6,9.8]){
-    tm.push(BABYLON.Matrix.Translation(x,1.7,z));
+    trunk.thinInstanceAdd(BABYLON.Matrix.Translation(x,1.6,z));
     for(let k=0;k<3;k++){
-      const s=0.75+((x+k*7)%5)*0.12;
-      bm.push(BABYLON.Matrix.Compose(new BABYLON.Vector3(s,s*0.85,s),
-        BABYLON.Quaternion.RotationYawPitchRoll(x+k,z,k),
-        new BABYLON.Vector3(x+(k-1)*0.8,4.1+k*0.55,z+(k%2?0.5:-0.4))));
+      const s=0.85+((x+k*7)%5)*0.1;
+      card.thinInstanceAdd(BABYLON.Matrix.Compose(
+        new BABYLON.Vector3(s,s,s),
+        BABYLON.Quaternion.RotationYawPitchRoll(k*Math.PI/3+x,0,0),
+        new BABYLON.Vector3(x,4.4,z)));
     }
   }
-  trunk.alwaysSelectAsActiveMesh=true;blob.alwaysSelectAsActiveMesh=true;
-  for(const m of tm)trunk.thinInstanceAdd(m);
-  for(const m of bm)blob.thinInstanceAdd(m);
-  
-  shadow.addShadowCaster(trunk);shadow.addShadowCaster(blob);
+  shadow.addShadowCaster(trunk);shadow.addShadowCaster(card);
 
-  // street lamps: pole + emissive head + real point light (many lights at once)
-  const poleMat=pbr(scene,"pole",{albedoColor:new BABYLON.Color3(0.16,0.17,0.19),metallic:0.7,roughness:0.45});
+  // street lamps + volumetric cones
+  const poleMat=pbr(scene,"pole",{albedoColor:new BABYLON.Color3(0.16,0.17,0.19),
+    metallic:0.7,roughness:0.45});
   const headMat=pbr(scene,"lampHead",{albedoColor:new BABYLON.Color3(1,0.8,0.5),
     emissiveColor:new BABYLON.Color3(1,0.66,0.30),metallic:0,roughness:0.4});
   for(let x=-36;x<=36;x+=9)for(const z of[-0.7,7.9]){
     const pole=BABYLON.MeshBuilder.CreateCylinder("pole",{height:5.2,diameter:0.14},scene);
     pole.position.set(x,2.6,z);pole.material=poleMat;shadow.addShadowCaster(pole);
-    const arm=box(scene,"arm",0.1,0.1,1.3,x,5.15,z+(z<3?0.6:-0.6),poleMat);
+    box(scene,"arm",0.1,0.1,1.3,x,5.15,z+(z<3?0.6:-0.6),poleMat);
     const head=BABYLON.MeshBuilder.CreateSphere("head",{diameter:0.34},scene);
     head.position.set(x,5.05,z+(z<3?1.2:-1.2));head.material=headMat;
-    const pl=new BABYLON.PointLight("lamp",head.position.clone(),scene);
-    pl.diffuse=new BABYLON.Color3(1,0.68,0.34);pl.intensity=26;pl.range=15;
-    lampLights.push(pl);
-    // fake volumetric cone under lamp
+    addPoint(head.position.clone(),new BABYLON.Color3(1,0.68,0.34),26,15);
     const cone=BABYLON.MeshBuilder.CreateCylinder("cone",
       {height:4.9,diameterTop:0.3,diameterBottom:3.4,openEnded:true},scene);
     cone.position.set(head.position.x,2.55,head.position.z);
     cone.material=shaftMaterial(scene,0.10);
     cone.isPickable=false;shafts.push(cone);
   }
+  // power lines: catenary tubes along both sides
+  const wireMat=pbr(scene,"wire",{albedoColor:new BABYLON.Color3(0.05,0.05,0.06),
+    metallic:0,roughness:0.9});
+  for(const z of[-3.4,10.6])for(const dy of[0,0.35]){
+    const pts=[];
+    for(let x=-44;x<=44;x+=2){
+      const sag=Math.abs(((x+44)%9)/9-0.5)*2;
+      pts.push(new BABYLON.Vector3(x,6.4+dy-(1-sag)*0.55,z));
+    }
+    const tube=BABYLON.MeshBuilder.CreateTube("wire",
+      {path:pts,radius:0.022,tessellation:5},scene);
+    tube.material=wireMat;tube.isPickable=false;
+  }
+  // props: benches, planters, cones, bins
+  const woodMat=pbr(scene,"wood",{albedoColor:new BABYLON.Color3(0.42,0.27,0.16),
+    metallic:0,roughness:0.9});
+  const bench=BABYLON.MeshBuilder.CreateBox("bench",{width:1.9,height:0.12,depth:0.55},scene);
+  bench.material=woodMat;bench.alwaysSelectAsActiveMesh=true;
+  const planter=BABYLON.MeshBuilder.CreateBox("planter",{width:1.4,height:0.55,depth:0.6},scene);
+  planter.material=kerbMat;planter.alwaysSelectAsActiveMesh=true;
+  const coneMat=pbr(scene,"cone",{albedoColor:new BABYLON.Color3(0.85,0.32,0.08),
+    metallic:0,roughness:0.7});
+  const tcone=BABYLON.MeshBuilder.CreateCylinder("tcone",
+    {height:0.55,diameterTop:0.08,diameterBottom:0.34},scene);
+  tcone.material=coneMat;tcone.alwaysSelectAsActiveMesh=true;
+  const binMat=pbr(scene,"bin",{albedoColor:new BABYLON.Color3(0.16,0.35,0.22),
+    metallic:0.4,roughness:0.6});
+  const bin=BABYLON.MeshBuilder.CreateCylinder("bin",{height:0.75,diameter:0.45},scene);
+  bin.material=binMat;bin.alwaysSelectAsActiveMesh=true;
+  for(let x=-34;x<=34;x+=8.5){
+    bench.thinInstanceAdd(BABYLON.Matrix.Translation(x,0.55,-2.9));
+    bench.thinInstanceAdd(BABYLON.Matrix.Translation(x+4,0.55,10.1));
+    planter.thinInstanceAdd(BABYLON.Matrix.Translation(x+2,0.42,-3.1));
+    planter.thinInstanceAdd(BABYLON.Matrix.Translation(x-2,0.42,10.3));
+    bin.thinInstanceAdd(BABYLON.Matrix.Translation(x+1,0.62,-0.6));
+    bin.thinInstanceAdd(BABYLON.Matrix.Translation(x-1,0.62,7.8));
+  }
+  for(const[cx,cz]of[[-14,1.2],[-13.2,1.2],[18,6.0],[18.8,6.0],[2,0.8]])
+    tcone.thinInstanceAdd(BABYLON.Matrix.Translation(cx,0.28,cz));
 
-  // parked motorbikes + a car (simple PBR shapes, glossy paint)
-  const paint=pbr(scene,"paint",{albedoColor:new BABYLON.Color3(0.55,0.08,0.08),
-    metallic:0.25,roughness:0.22,environmentIntensity:1.2});
-  const tyre=pbr(scene,"tyre",{albedoColor:new BABYLON.Color3(0.03,0.03,0.03),metallic:0,roughness:0.95});
+  // vehicles: parked bikes + car, plus moving traffic with headlights
+  const tyre=pbr(scene,"tyre",{albedoColor:new BABYLON.Color3(0.03,0.03,0.03),
+    metallic:0,roughness:0.95});
   function bike(x,z,ry,col){
     const g=new BABYLON.TransformNode("bike",scene);g.position.set(x,0,z);g.rotation.y=ry;
-    const m=pbr(scene,"bikePaint",{albedoColor:col,metallic:0.2,roughness:0.3,environmentIntensity:1.1});
+    const m=pbr(scene,"bikePaint",{albedoColor:col,metallic:0.2,roughness:0.3,
+      environmentIntensity:1.1});
     box(scene,"body",1.5,0.42,0.34,0,0.55,0,m,g);
     box(scene,"seat",0.8,0.14,0.3,-0.25,0.82,0,tyre,g);
     for(const wx of[-0.62,0.62]){
       const wh=BABYLON.MeshBuilder.CreateTorus("wheel",{diameter:0.52,thickness:0.11},scene);
-      wh.position.set(wx,0.28,0);wh.material=tyre;wh.parent=g;shadow.addShadowCaster(wh);
+      wh.position.set(wx,0.28,0);wh.material=tyre;wh.parent=g;
     }
     g.getChildMeshes().forEach(mm=>shadow.addShadowCaster(mm));
-    return g;
-  }
+    return g;}
   bike(-8,0.9,0.12,new BABYLON.Color3(0.1,0.35,0.4));
   bike(-6.4,0.9,-0.06,new BABYLON.Color3(0.7,0.5,0.1));
   bike(11,6.3,Math.PI+0.1,new BABYLON.Color3(0.2,0.2,0.55));
-  const car=new BABYLON.TransformNode("car",scene);car.position.set(3.5,0,5.6);
-  box(scene,"carBody",4.4,0.62,1.8,0,0.55,0,paint,car);
-  const cabinGlass=pbr(scene,"cabin",{albedoColor:new BABYLON.Color3(0.06,0.08,0.11),
-    metallic:0.2,roughness:0.06,environmentIntensity:1.6});
-  box(scene,"cabin",2.3,0.55,1.65,-0.15,1.1,0,cabinGlass,car);
-  for(const[wx,wz]of[[-1.5,0.85],[1.5,0.85],[-1.5,-0.85],[1.5,-0.85]]){
-    const wh=BABYLON.MeshBuilder.CreateCylinder("cwheel",{height:0.24,diameter:0.66},scene);
-    wh.rotation.x=Math.PI/2;wh.position.set(wx,0.33,wz);wh.material=tyre;wh.parent=car;
-  }
-  car.getChildMeshes().forEach(mm=>shadow.addShadowCaster(mm));
+  function car(x,z,ry,col){
+    const g=new BABYLON.TransformNode("car",scene);
+    g.position.set(x,0,z);g.rotation.y=ry;
+    const paint=pbr(scene,"paint",{albedoColor:col,metallic:0.25,roughness:0.22,
+      environmentIntensity:1.2});
+    box(scene,"carBody",4.4,0.62,1.8,0,0.55,0,paint,g);
+    const cabinGlass=pbr(scene,"cabin",{albedoColor:new BABYLON.Color3(0.06,0.08,0.11),
+      metallic:0.2,roughness:0.06,environmentIntensity:1.6});
+    box(scene,"cabin",2.3,0.55,1.65,-0.15,1.1,0,cabinGlass,g);
+    const hl=pbr(scene,"headlight",{albedoColor:new BABYLON.Color3(1,0.95,0.8),
+      emissiveColor:new BABYLON.Color3(1,0.9,0.65),metallic:0,roughness:0.3});
+    box(scene,"hl",0.08,0.16,0.4,2.21,0.62,0.55,hl,g);
+    box(scene,"hl",0.08,0.16,0.4,2.21,0.62,-0.55,hl,g);
+    const tl=pbr(scene,"taillight",{albedoColor:new BABYLON.Color3(0.6,0.05,0.05),
+      emissiveColor:new BABYLON.Color3(0.8,0.08,0.08),metallic:0,roughness:0.3});
+    box(scene,"tl",0.08,0.14,0.42,-2.21,0.66,0.55,tl,g);
+    box(scene,"tl",0.08,0.14,0.42,-2.21,0.66,-0.55,tl,g);
+    for(const[wx,wz]of[[-1.5,0.85],[1.5,0.85],[-1.5,-0.85],[1.5,-0.85]]){
+      const wh=BABYLON.MeshBuilder.CreateCylinder("cwheel",{height:0.24,diameter:0.66},scene);
+      wh.rotation.x=Math.PI/2;wh.position.set(wx,0.33,wz);wh.material=tyre;wh.parent=g;
+    }
+    g.getChildMeshes().forEach(mm=>shadow.addShadowCaster(mm));
+    return g;}
+  car(3.5,5.9,0,new BABYLON.Color3(0.55,0.08,0.08));
+  const moverCar=car(-30,2.2,0,new BABYLON.Color3(0.12,0.16,0.35));
+  movers.push({node:moverCar,speed:7.5,dir:1});
+  const moverBike=bike(28,5.0,Math.PI,new BABYLON.Color3(0.75,0.75,0.78));
+  movers.push({node:moverBike,speed:9,dir:-1});
 
-  // rain particles
+  // rain
   rainPS=new BABYLON.ParticleSystem("rain",6000,scene);
   const rc=makeCanvas(8,64),rctx=rc.getContext("2d");
   const grad=rctx.createLinearGradient(0,0,0,64);
@@ -364,26 +443,39 @@ async function build(){
   rctx.fillStyle=grad;rctx.fillRect(3,0,2,64);
   rainPS.particleTexture=texFromCanvas(scene,rc);
   rainPS.emitter=new BABYLON.Vector3(0,14,3.6);
-  rainPS.minEmitBox=new BABYLON.Vector3(-30,0,-8);rainPS.maxEmitBox=new BABYLON.Vector3(30,0,8);
-  rainPS.direction1=new BABYLON.Vector3(-0.6,-1,0);rainPS.direction2=new BABYLON.Vector3(-0.6,-1,0);
+  rainPS.minEmitBox=new BABYLON.Vector3(-30,0,-8);
+  rainPS.maxEmitBox=new BABYLON.Vector3(30,0,8);
+  rainPS.direction1=new BABYLON.Vector3(-0.6,-1,0);
+  rainPS.direction2=new BABYLON.Vector3(-0.6,-1,0);
   rainPS.minEmitPower=16;rainPS.maxEmitPower=20;
   rainPS.minLifeTime=0.7;rainPS.maxLifeTime=0.9;
   rainPS.minSize=0.35;rainPS.maxSize=0.6;
   rainPS.emitRate=5200;rainPS.blendMode=BABYLON.ParticleSystem.BLENDMODE_ADD;
-  rainPS.color1=new BABYLON.Color4(0.55,0.65,0.85,0.35);rainPS.color2=new BABYLON.Color4(0.55,0.65,0.85,0.15);
+  rainPS.color1=new BABYLON.Color4(0.55,0.65,0.85,0.35);
+  rainPS.color2=new BABYLON.Color4(0.55,0.65,0.85,0.15);
   rainPS.colorDead=new BABYLON.Color4(0.55,0.65,0.85,0);
 
-  // post-processing: bloom + ACES + FXAA/MSAA, SSAO2, SSR
+  // post: bloom + ACES + grade + grain + chromatic aberration, SSAO2, SSR
   pipe=new BABYLON.DefaultRenderingPipeline("pipe",true,scene,[camera]);
   pipe.samples=4;pipe.fxaaEnabled=true;
   pipe.bloomEnabled=true;pipe.bloomThreshold=0.72;pipe.bloomWeight=0.55;
   pipe.bloomKernel=48;pipe.bloomScale=0.6;
   pipe.imageProcessing.toneMappingEnabled=true;
   pipe.imageProcessing.toneMappingType=BABYLON.ImageProcessingConfiguration.TONEMAPPING_ACES;
-  pipe.imageProcessing.exposure=1.12;pipe.imageProcessing.contrast=1.06;
+  pipe.imageProcessing.exposure=1.28;pipe.imageProcessing.contrast=1.06;
   pipe.imageProcessing.vignetteEnabled=true;pipe.imageProcessing.vignetteWeight=1.6;
+  pipe.imageProcessing.colorCurvesEnabled=true;
+  const curves=new BABYLON.ColorCurves();
+  curves.globalSaturation=18;curves.shadowsHue=220;curves.shadowsDensity=22;
+  curves.highlightsHue=32;curves.highlightsDensity=26;
+  pipe.imageProcessing.colorCurves=curves;
+  pipe.grainEnabled=true;pipe.grain.intensity=7;pipe.grain.animated=true;
+  pipe.chromaticAberrationEnabled=true;
+  pipe.chromaticAberration.aberrationAmount=14;
+  pipe.chromaticAberration.radialIntensity=0.6;
   try{
-    const ssao=new BABYLON.SSAO2RenderingPipeline("ssao",scene,{ssaoRatio:0.5,blurRatio:1},[camera]);
+    const ssao=new BABYLON.SSAO2RenderingPipeline("ssao",scene,
+      {ssaoRatio:0.5,blurRatio:1},[camera]);
     ssao.radius=1.6;ssao.totalStrength=0.85;ssao.base=0.12;
   }catch(e){console.warn("SSAO unavailable",e);}
   try{
@@ -395,41 +487,48 @@ async function build(){
   }catch(e){console.warn("SSR unavailable",e);}
 
   applyMode("sunset");
-  // camera dolly + drag look
   let t=0,dragX=0,dragY=0,down=false,lx=0,ly=0;
   canvas.addEventListener("pointerdown",e=>{down=true;lx=e.clientX;ly=e.clientY;});
   addEventListener("pointerup",()=>down=false);
   addEventListener("pointermove",e=>{if(!down)return;
     dragX+=(e.clientX-lx)*0.003;dragY+=(e.clientY-ly)*0.002;
     dragY=Math.max(-0.35,Math.min(0.35,dragY));lx=e.clientX;ly=e.clientY;});
-  let fpsAcc=0,fpsN=0,fpsShown=0;
+  let fpsAcc=0,fpsN=0;
   engine.runRenderLoop(()=>{
-    t+=engine.getDeltaTime()/1000;
+    const dt=Math.min(0.05,engine.getDeltaTime()/1000);t+=dt;
     const cx=-16+((t*1.15)%34);
     camera.position.set(cx,2.0+Math.sin(t*0.4)*0.15,1.4);
     camera.setTarget(new BABYLON.Vector3(
       cx+14+Math.sin(dragX)*10,1.7-dragY*6,3.6+Math.cos(dragX)*2));
+    winMat.setVector3("camPos",camera.position);
+    for(const mv of movers){
+      mv.node.position.x+=mv.speed*mv.dir*dt;
+      if(mv.node.position.x>46)mv.node.position.x=-46;
+      if(mv.node.position.x<-46)mv.node.position.x=46;
+    }
     if(rainPS.emitter)rainPS.emitter.x=cx+8;
     scene.render();
     fpsAcc+=engine.getFps();fpsN++;
-    if(fpsN>=20){fpsShown=Math.min(240,Math.round(fpsAcc/fpsN))||0;fpsAcc=0;fpsN=0;
-      info.textContent=`Renderer: ${rendererName} · ${fpsShown} fps · PBR + SSR + SSAO + bloom + ${lampLights.length} đèn điểm · kéo để nhìn quanh`;}
+    if(fpsN>=20){const f=Math.min(240,Math.round(fpsAcc/fpsN))||0;
+      fpsAcc=0;fpsN=0;
+      info.textContent=`Renderer: ${rendererName} · ${f} fps · PBR CC0 + SSR + SSAO + ${lampLights.length} đèn · kéo để nhìn quanh`;}
   });
   addEventListener("resize",()=>engine.resize());
-  window.__PROTO_SCENE__=scene;window.__PROTO_READY__=true;
+  window.__PROTO_SCENE__=scene;
+  window.__PROTO_READY__=true;
   window.__PROTO_RENDERER__=rendererName;
 }
 
 function shaftMaterial(scene,alpha){
   const m=new BABYLON.ShaderMaterial("shaft",scene,
-    {vertexSource:`attribute vec3 position;attribute vec3 normal;attribute vec2 uv;uniform mat4 world;uniform mat4 viewProjection;varying vec2 vUV;varying vec3 vN;varying vec3 vW;
-      void main(){vUV=uv;vN=normal;
-      vec4 wp=world*vec4(position,1.0);vW=wp.xyz;
+    {vertexSource:`attribute vec3 position;attribute vec3 normal;attribute vec2 uv;
+      uniform mat4 world;uniform mat4 viewProjection;
+      varying vec2 vUV;varying vec3 vN;varying vec3 vW;
+      void main(){vUV=uv;vN=normal;vec4 wp=world*vec4(position,1.0);vW=wp.xyz;
       gl_Position=viewProjection*wp;}`,
      fragmentSource:`varying vec2 vUV;varying vec3 vN;varying vec3 vW;
       uniform float uAlpha;uniform vec3 uColor;
-      void main(){float a=pow(vUV.y,1.8)*uAlpha;
-      gl_FragColor=vec4(uColor,a);}`},
+      void main(){float a=pow(vUV.y,1.8)*uAlpha;gl_FragColor=vec4(uColor,a);}`},
     {attributes:["position","normal","uv"],uniforms:["uAlpha","uColor"],
      needAlphaBlending:true});
   m.setFloat("uAlpha",alpha);
@@ -443,6 +542,7 @@ function applyMode(mode){
   state.mode=mode;
   document.getElementById("bSun").classList.toggle("on",mode==="sunset");
   document.getElementById("bDay").classList.toggle("on",mode==="day");
+  const winMat=scene.getMaterialByName("win");
   if(mode==="sunset"){
     skyMat.setColor3("top",new BABYLON.Color3(0.16,0.22,0.45));
     skyMat.setColor3("mid",new BABYLON.Color3(1.05,0.45,0.18));
@@ -457,6 +557,7 @@ function applyMode(mode){
     lampLights.forEach(l=>l.intensity=l.range>12?26:14);
     shafts.forEach(s=>s.isVisible=true);
     pipe.imageProcessing.exposure=1.28;
+    if(winMat)winMat.setFloat("uWarm",1.15);
   }else{
     skyMat.setColor3("top",new BABYLON.Color3(0.30,0.52,0.86));
     skyMat.setColor3("mid",new BABYLON.Color3(0.72,0.82,0.94));
@@ -471,6 +572,7 @@ function applyMode(mode){
     lampLights.forEach(l=>l.intensity=2);
     shafts.forEach(s=>s.isVisible=false);
     pipe.imageProcessing.exposure=1.0;
+    if(winMat)winMat.setFloat("uWarm",0.55);
   }
   if(state.rain)applyRain(true);
 }
@@ -485,7 +587,6 @@ function applyRain(on){
 document.getElementById("bSun").onclick=()=>applyMode("sunset");
 document.getElementById("bDay").onclick=()=>applyMode("day");
 document.getElementById("bRain").onclick=()=>applyRain(!state.rain);
-// QA hooks for screenshot bench
 window.__PROTO_SET__=(mode,rain)=>{applyMode(mode);applyRain(!!rain);};
 build().catch(e=>{info.textContent="Lỗi khởi tạo: "+e.message;console.error(e);});
 </script>
