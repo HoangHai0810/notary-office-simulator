@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Văn Phòng Công Chứng — Babylon</title>
+<link rel="icon" href="data:,">
 <style>
   html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b0e14;font-family:system-ui,sans-serif}
   #c{width:100%;height:100%;display:block;touch-action:none}
@@ -12,7 +13,7 @@
   #hud b{font-size:15px}
   #prompt{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);color:#fff;
        background:rgba(10,12,18,.65);padding:9px 18px;border-radius:999px;font-size:15px;display:none;z-index:5}
-  #toast{position:fixed;left:50%;top:64px;transform:translateX(-50%);color:#fff;
+  #toast{position:fixed;left:50%;top:118px;transform:translateX(-50%);color:#fff;
        background:rgba(20,40,24,.8);padding:10px 20px;border-radius:12px;font-size:15px;display:none;z-index:6}
   #dossier{position:fixed;inset:0;background:rgba(8,10,14,.72);display:none;z-index:10;
        align-items:center;justify-content:center}
@@ -523,7 +524,8 @@ function buildOffice(shadow,addPoint){
 <script>
 // ---------- gameplay slice 1 ----------
 const G={money:5000000,rep:50,risk:0,day:1,clock:7*60,served:0,correct:0,wrong:0,
-  customer:null,caseData:null,open:false,phase:"playing"};
+  counter:null,queue:[],all:[],left:0,spawnT:6,spawned:0,
+  caseData:null,open:false,decided:false,phase:"playing"};
 const fmt=n=>n.toLocaleString("vi-VN")+"đ";
 const SURNAMES=["Nguyễn","Trần","Lê","Phạm","Hoàng","Vũ","Đặng","Bùi","Đỗ","Hồ"];
 const MIDDLES=["Văn","Thị","Minh","Thu","Quốc","Thanh","Hữu","Ngọc"];
@@ -625,15 +627,110 @@ function makePerson(rng){
     const arm=box(scene,"arm",0.11,0.58,0.13,sx*2.1,1.08,0,mShirt,g);arms.push(arm);
   }
   g.getChildMeshes().forEach(m=>window.__SHADOW__.addShadowCaster(m));
-  return {node:g,legs,arms,torso};
+  // patience bar above head (billboarded, color = remaining patience)
+  const bar=new BABYLON.TransformNode("bar",scene);
+  bar.parent=g;bar.position.y=2.04;
+  const barBg=BABYLON.MeshBuilder.CreatePlane("barBg",{width:0.58,height:0.09},scene);
+  const mBg=new BABYLON.StandardMaterial("barBgM",scene);
+  mBg.diffuseColor=new BABYLON.Color3(0.05,0.05,0.06);
+  mBg.emissiveColor=new BABYLON.Color3(0.05,0.05,0.06);
+  mBg.disableLighting=true;barBg.material=mBg;barBg.parent=bar;
+  barBg.billboardMode=BABYLON.Mesh.BILLBOARDMODE_ALL;barBg.isPickable=false;
+  const barFg=BABYLON.MeshBuilder.CreatePlane("barFg",{width:0.52,height:0.055},scene);
+  const barMat=new BABYLON.StandardMaterial("barFgM",scene);
+  barMat.diffuseColor=new BABYLON.Color3(0.2,0.85,0.3);
+  barMat.emissiveColor=new BABYLON.Color3(0.2,0.85,0.3);
+  barMat.disableLighting=true;barFg.material=barMat;barFg.parent=barBg;
+  barFg.position.z=-0.006;barFg.isPickable=false;
+  bar.setEnabled(false);
+  return {node:g,legs,arms,torso,head,bar,barFg,barMat};
 }
 let custRng=mulberry(Date.now()%100000);
+// ---------- slice 2: queue + patience ----------
+const CHAIRS=[-5.6,-4.85,-4.1,-3.35].map(x=>({x,z:-10.5}));
+const COUNTER_POS={x:2.6,z:-4.75};
+const V=(x,z)=>new BABYLON.Vector3(x,0,z);
+function setPath(c,points,onArrive){
+  c.path=points;c.onArrive=onArrive||null;
+}
+function enterPrefix(c){
+  // waypoints from wherever the customer is to just inside the door
+  const p=c.node.position;
+  if(p.z>-3.8)return [V(0,-1.6),V(0,-4.7)];
+  return [];
+}
+function goChair(c,i){
+  c.chair=i;c.sitting=false;
+  const ch=CHAIRS[i],p=c.node.position;
+  let pts=enterPrefix(c);
+  if(p.z<-9&&pts.length===0)pts=[V(p.x,-9.65),V(ch.x,-9.65),V(ch.x,ch.z)];
+  else pts=pts.concat([V(-0.6,-4.95),V(ch.x,-9.65),V(ch.x,ch.z)]);
+  c.state="toChair";c.speed=1.7;
+  setPath(c,pts,()=>{c.state="sitting";c.sitting=true;c.faceYaw=0;});
+}
+function goCounter(c){
+  c.chair=-1;c.sitting=false;
+  const p=c.node.position;
+  let pts=enterPrefix(c);
+  if(p.z<-6&&pts.length===0)pts=[V(p.x,-9.65),V(0.4,-4.95),V(COUNTER_POS.x,COUNTER_POS.z)];
+  else pts=pts.concat([V(0.4,-4.95),V(COUNTER_POS.x,COUNTER_POS.z)]);
+  c.state="toCounter";c.speed=1.8;
+  setPath(c,pts,()=>{
+    c.state="atCounter";c.faceYaw=Math.PI;
+    toast("Khách tới quầy: hồ sơ "+c.caseData.type.name,true);});
+}
+function leaveOffice(c,angry){
+  c.sitting=false;c.chair=-1;
+  const p=c.node.position,exitX=-6+custRng()*12;
+  let pts;
+  if(p.z<-6)pts=[V(p.x,-9.65),V(0,-4.95),V(0,-4.7),V(0,-1.6),V(exitX,10.8)];
+  else if(p.z<-3.8)pts=[V(0,-4.7),V(0,-1.6),V(exitX,10.8)];
+  else pts=[V(exitX,10.8)];
+  c.state="leave";c.speed=angry?2.45:1.9;
+  setPath(c,pts,()=>{
+    c.node.dispose();
+    const i=G.all.indexOf(c);if(i>=0)G.all.splice(i,1);});
+}
+function reassignChairs(){
+  G.queue.forEach((q,i)=>{if(q.chair!==i)goChair(q,i);});
+}
+function advanceQueue(){
+  if(G.counter||G.queue.length===0)return;
+  const c=G.queue.shift();
+  G.counter=c;goCounter(c);reassignChairs();
+}
+function expireCustomer(c){
+  G.rep=Math.max(0,G.rep-5);G.left++;c.angry=true;
+  toast("Khách chờ quá lâu, bỏ đi! Uy tín -5",false);
+  if(c===G.counter){
+    G.counter=null;G.caseData=null;
+    if(G.open)closeDossier();
+    leaveOffice(c,true);advanceQueue();
+  }else{
+    const i=G.queue.indexOf(c);if(i>=0)G.queue.splice(i,1);
+    leaveOffice(c,true);reassignChairs();
+  }
+}
 function spawnCustomer(){
-  if(G.customer||G.clock>=19*60)return;
+  if(G.clock>=19*60)return false;
+  const active=(G.counter?1:0)+G.queue.length;
+  if(active>=1+CHAIRS.length)return false;
   const p=makePerson(custRng);
-  p.node.position.set(0,0,11);
-  G.customer={...p,state:"walkIn",t:0,caseData:genCase(custRng)};
-  G.caseData=G.customer.caseData;
+  p.node.position.set(-5+custRng()*10,0,10.8);
+  const patienceMax=78+custRng()*44;
+  const c={...p,state:"enter",t:custRng()*10,caseData:genCase(custRng),
+    patience:patienceMax,patienceMax,path:[],onArrive:null,
+    chair:-1,sitting:false,angry:false,speed:1.7,faceYaw:null};
+  G.all.push(c);G.spawned++;
+  if(!G.counter&&G.queue.length===0){G.counter=c;goCounter(c);}
+  else{G.queue.push(c);goChair(c,G.queue.length-1);}
+  return true;
+}
+function spawnInterval(){
+  if(G.spawned===1)return 6;
+  if(G.spawned===2)return 10;
+  const prog=Math.min(1,Math.max(0,(G.clock-7*60)/(12*60)));
+  return (20-9*prog)*(0.75+custRng()*0.5);
 }
 function toast(msg,ok){
   const el=document.getElementById("toast");
@@ -642,9 +739,9 @@ function toast(msg,ok){
   clearTimeout(el._t);el._t=setTimeout(()=>el.style.display="none",3600);
 }
 function openDossier(){
-  if(!G.customer||G.customer.state!=="waiting")return;
-  G.open=true;
-  const d=G.caseData;
+  if(!G.counter||G.counter.state!=="atCounter"||G.open)return;
+  G.open=true;G.decided=false;
+  const d=G.counter.caseData;G.caseData=d;
   document.getElementById("fee").textContent="Phí: "+fmt(d.fee);
   document.getElementById("dtitle").textContent="Hồ sơ: "+d.type.name;
   document.getElementById("dsub").textContent=
@@ -658,7 +755,8 @@ function closeDossier(){
   G.open=false;document.getElementById("dossier").style.display="none";
 }
 function decide(approve){
-  const d=G.caseData;if(!d||!G.customer)return;
+  const d=G.caseData;if(!d||!G.counter||G.decided)return;
+  G.decided=true;
   const dirty=d.errors.length>0;
   const v=document.getElementById("verdict");
   let msg="";
@@ -673,15 +771,16 @@ function decide(approve){
   G.served++;
   v.innerHTML=msg;v.style.display="block";
   toast(msg,approve!==dirty);
-  G.customer.state="leave";G.customer.t=0;
+  const c=G.counter;G.counter=null;G.caseData=null;
+  leaveOffice(c,false);
+  advanceQueue();
   setTimeout(()=>{closeDossier();},approve&&!dirty?900:2200);
-  G.caseData=null;
 }
 document.getElementById("btnOk").onclick=()=>decide(true);
 document.getElementById("btnNo").onclick=()=>decide(false);
 document.getElementById("btnClose").onclick=closeDossier;
 // player controls
-const keys={};let yaw=Math.PI,pitch=0,locked=false;
+const keys={};let yaw=0,pitch=0,locked=false;
 addEventListener("keydown",e=>{keys[e.code]=true;
   if(e.code==="KeyE"&&!G.open)openDossier();
   if(e.code==="Escape"&&G.open)closeDossier();});
@@ -718,66 +817,130 @@ function movePlayer(dt){
     Math.sin(yaw)*Math.cos(pitch),Math.sin(pitch),Math.cos(yaw)*Math.cos(pitch)));
   camera.setTarget(look);
 }
-function updateCustomer(dt){
-  const c=G.customer;if(!c)return;
-  c.t+=dt;
-  const walk=(target,speed)=>{
+function lerpAngle(a,b,k){
+  let d=(b-a)%(Math.PI*2);
+  if(d>Math.PI)d-=Math.PI*2;if(d<-Math.PI)d+=Math.PI*2;
+  return a+d*k;
+}
+function patienceColor(f){
+  // green -> amber -> red
+  const g=[0.2,0.85,0.3],a=[1,0.65,0.1],r=[0.95,0.15,0.1];
+  const mix=(u,v,k)=>u.map((x,i)=>x+(v[i]-x)*k);
+  return f>0.5?mix(a,g,(f-0.5)*2):mix(r,a,f*2);
+}
+function updateCustomers(dt){
+  const expired=[];
+  for(const c of G.all.slice()){
+    c.t+=dt;
     const p=c.node.position;
-    const dir=target.subtract(p);dir.y=0;
-    const dist=dir.length();
-    if(dist<0.08)return true;
-    dir.normalize();
-    p.addInPlace(dir.scale(Math.min(dist,speed*dt)));
-    c.node.rotation.y=Math.atan2(dir.x,dir.z);
-    const sw=Math.sin(c.t*9)*0.5;
-    c.legs[0].rotation.x=sw;c.legs[1].rotation.x=-sw;
-    c.arms[0].rotation.x=-sw*0.7;c.arms[1].rotation.x=sw*0.7;
-    c.torso.position.y=1.12+Math.abs(Math.sin(c.t*9))*0.03;
-    return false;};
-  if(c.state==="walkIn"){
-    if(walk(new BABYLON.Vector3(0,0,-4.6),1.7))c.state="toCounter";
-  }else if(c.state==="toCounter"){
-    if(walk(new BABYLON.Vector3(2.6,0,-4.75),1.7)){
-      c.state="waiting";c.node.rotation.y=Math.PI;
-      c.legs.forEach(l=>l.rotation.x=0);c.arms.forEach(a=>a.rotation.x=0);
-      toast("Khách tới quầy: hồ sơ "+c.caseData.type.name,true);}
-  }else if(c.state==="leave"){
-    if(walk(new BABYLON.Vector3(0,0,-4.6),1.9))c.state="leaveStreet";
-  }else if(c.state==="leaveStreet"){
-    if(walk(new BABYLON.Vector3(6,0,10.5),1.9)){
-      c.node.dispose();G.customer=null;
-      setTimeout(spawnCustomer,1200);}
+    // --- walking along waypoints ---
+    if(c.path.length>0){
+      const target=c.path[0];
+      const dir=target.subtract(p);dir.y=0;
+      const dist=dir.length();
+      if(dist<0.09){
+        c.path.shift();
+        if(c.path.length===0&&c.onArrive){const f=c.onArrive;c.onArrive=null;f();}
+      }else{
+        dir.normalize();
+        p.addInPlace(dir.scale(Math.min(dist,c.speed*dt)));
+        c.node.rotation.y=lerpAngle(c.node.rotation.y,
+          Math.atan2(dir.x,dir.z),Math.min(1,dt*10));
+        const sw=Math.sin(c.t*(c.angry?12:9))*(c.angry?0.65:0.5);
+        c.legs[0].rotation.x=sw;c.legs[1].rotation.x=-sw;
+        c.legs.forEach(l=>{l.position.y=0.41;l.position.z=0;});
+        c.arms[0].rotation.x=-sw*0.7;c.arms[1].rotation.x=sw*0.7;
+        c.torso.position.y=1.12+Math.abs(Math.sin(c.t*9))*0.03;
+        c.torso.rotation.z=c.angry?Math.sin(c.t*12)*0.06:0;
+      }
+    }else{
+      // --- idle pose: sitting on chair or standing at counter ---
+      const frac=c.patience/c.patienceMax;
+      const impatient=frac<0.35&&c.state!=="leave";
+      const k=Math.min(1,dt*7);
+      const legTarget=c.sitting?-0.95:0;
+      c.legs[0].rotation.x+=(legTarget-c.legs[0].rotation.x)*k;
+      const tap=c.sitting&&impatient?Math.sin(c.t*11)*0.16:0;
+      c.legs[1].rotation.x+=(legTarget+tap-c.legs[1].rotation.x)*k;
+      const legY=c.sitting?0.62:0.41,legZ=c.sitting?0.22:0;
+      c.legs.forEach(l=>{
+        l.position.y+=(legY-l.position.y)*k;
+        l.position.z+=(legZ-l.position.z)*k;});
+      const armTarget=c.sitting?-0.3:0;
+      c.arms.forEach(a=>a.rotation.x+=(armTarget-a.rotation.x)*k);
+      c.torso.position.y+=(1.12-c.torso.position.y)*k;
+      c.torso.rotation.z=impatient?Math.sin(c.t*7)*0.05:0;
+      c.head.rotation.y=impatient?Math.sin(c.t*3.1)*0.45:0;
+      if(c.faceYaw!==null)
+        c.node.rotation.y=lerpAngle(c.node.rotation.y,c.faceYaw,Math.min(1,dt*6));
+    }
+    // sit / stand height
+    const yTarget=c.sitting?-0.34:0;
+    p.y+=(yTarget-p.y)*Math.min(1,dt*7);
+    // --- patience ---
+    const inside=p.z<-3.8;
+    c.bar.setEnabled(inside);
+    if(inside&&c.state!=="leave"){
+      let rate=1;
+      if(c.state==="toCounter")rate=0.6;
+      else if(c.state==="atCounter")rate=G.open?0:0.45;
+      c.patience-=rate*dt;
+      if(c.patience<=0){c.patience=0;expired.push(c);}
+    }
+    const frac=Math.max(0,Math.min(1,c.patience/c.patienceMax));
+    c.barFg.scaling.x=Math.max(0.001,frac);
+    c.barFg.position.x=-(1-frac)*0.26;
+    const col=patienceColor(frac);
+    c.barMat.diffuseColor.set(col[0],col[1],col[2]);
+    c.barMat.emissiveColor.set(col[0],col[1],col[2]);
+    const pulse=frac<0.3&&c.state!=="leave"?1+0.14*Math.sin(c.t*10):1;
+    c.bar.scaling.set(pulse,pulse,pulse);
   }
+  for(const c of expired)expireCustomer(c);
 }
 function hud(){
   const hh=String(Math.floor(G.clock/60)).padStart(2,"0");
   const mm=String(Math.floor(G.clock%60)).padStart(2,"0");
   info.innerHTML=`Ngày ${G.day} · ${hh}:${mm} · Tiền ${fmt(G.money)} · Uy tín ${G.rep} · Rủi ro ${G.risk}`+
-    `<br>Đã phục vụ ${G.served} (đúng ${G.correct} / sai ${G.wrong}) · ${rendererName}`+
+    `<br>Đã phục vụ ${G.served} (đúng ${G.correct} / sai ${G.wrong}) · Hàng chờ ${G.queue.length} · Bỏ đi ${G.left} · ${rendererName}`+
     `<br>WASD đi lại, chuột nhìn quanh, E mở hồ sơ khi khách tới quầy`;
   const pr=document.getElementById("prompt");
-  if(G.customer&&G.customer.state==="waiting"&&!G.open){
-    pr.textContent="Khách đang chờ — bấm E để mở hồ sơ "+G.customer.caseData.type.name;
+  if(G.counter&&G.counter.state==="atCounter"&&!G.open){
+    pr.textContent="Khách đang chờ — bấm E để mở hồ sơ "+G.counter.caseData.type.name;
     pr.style.display="block";
   }else pr.style.display="none";
+}
+let dayDone=false;
+function endDay(){
+  dayDone=true;
+  toast(`Hết ngày ${G.day}: phục vụ ${G.served}, đúng ${G.correct}, sai ${G.wrong}, bỏ đi ${G.left}. Tiền ${fmt(G.money)}.`,true);
+  if(G.open)closeDossier();
+  const rest=G.all.filter(c=>c.state!=="leave");
+  G.counter=null;G.queue=[];G.caseData=null;
+  rest.forEach(c=>leaveOffice(c,false));
+  setTimeout(()=>{G.day++;G.clock=7*60;dayDone=false;
+    G.spawnT=6;spawnCustomer();},4000);
+}
+function stepGame(dt){
+  if(!G.open){
+    G.clock+=dt*2.4; // 07:00-19:00 in 5 real minutes
+    if(G.clock>=19*60&&!dayDone)endDay();
+  }
+  if(!dayDone){
+    G.spawnT-=dt;
+    if(G.spawnT<=0)G.spawnT=spawnCustomer()?spawnInterval():4;
+  }
+  updateCustomers(dt);
 }
 async function start(){
   await build();
   if(new URLSearchParams(location.search).has('lite'))engine.setHardwareScalingLevel(2.5);
   spawnCustomer();
-  let fpsAcc=0,fpsN=0,dayDone=false,hudT=1;
+  let hudT=1;
   engine.runRenderLoop(()=>{
     const dt=Math.min(0.05,engine.getDeltaTime()/1000);
-    if(!G.open){
-      movePlayer(dt);
-      G.clock+=dt*2.4; // 07:00-19:00 in 5 real minutes
-      if(G.clock>=19*60&&!dayDone){
-        dayDone=true;
-        toast(`Hết ngày ${G.day}: phục vụ ${G.served}, đúng ${G.correct}, sai ${G.wrong}. Tiền ${fmt(G.money)}.`,true);
-        setTimeout(()=>{G.day++;G.clock=7*60;dayDone=false;spawnCustomer();},4000);
-      }
-    }
-    updateCustomer(dt);
+    if(!G.open)movePlayer(dt);
+    stepGame(dt);
     for(const mv of movers){
       mv.node.position.x+=mv.speed*mv.dir*dt;
       if(mv.node.position.x>46)mv.node.position.x=-46;
@@ -789,8 +952,18 @@ async function start(){
   });
   addEventListener("resize",()=>engine.resize());
   window.__GAME__=G;
-  window.__GAME_OPEN__=()=>{if(G.customer){G.customer.state="waiting";
-    G.customer.node.position.set(2.6,0,-4.75);}openDossier();};
+  window.__CAMERA__=camera;
+  window.__LOOK__=(y,p)=>{yaw=y;if(p!==undefined)pitch=p;};
+  window.__SPAWN__=spawnCustomer;
+  window.__STEP__=dt=>{const c=G.clock;stepGame(dt);G.clock=c;};
+  window.__STATE__=()=>({counter:G.counter?G.counter.state:null,
+    queue:G.queue.map(q=>({state:q.state,chair:q.chair,
+      patience:Math.round(q.patience)})),
+    all:G.all.map(c=>({state:c.state,x:+c.node.position.x.toFixed(2),
+      z:+c.node.position.z.toFixed(2),patience:Math.round(c.patience)})),
+    rep:G.rep,left:G.left,served:G.served,money:G.money});
+  window.__GAME_OPEN__=()=>{if(G.counter){G.counter.state="atCounter";
+    G.counter.path=[];G.counter.node.position.set(2.6,0,-4.75);}openDossier();};
   window.__PROTO_READY__=true;
   window.__PROTO_RENDERER__=rendererName;
 }
