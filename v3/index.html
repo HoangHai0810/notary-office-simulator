@@ -553,8 +553,11 @@ function genCase(rng){
   const errors=[];
   const doc={type,fee:type.fee,a,b,land,expiry,signA:true,signB:true,
     seal:true,pagesOk:true,price:land.price,loan:Math.round(land.price*0.6)};
-  const possible=["expired","nameMismatch","idMismatch","missingSign","fakeSeal",
-    "missingPage","priceMismatch","underage"];
+  // only errors the player can actually prove from the pages shown
+  const base=["expired","missingSign","fakeSeal","missingPage","underage"];
+  const possible=type.id===3?base.concat(["nameMismatch","idMismatch","priceMismatch"])
+    :(type.id===2||type.id===5||type.id===6||type.id===8)
+      ?base.concat(["nameMismatch","idMismatch"]):base;
   const nErr=rng()<0.45?0:(rng()<0.75?1:2);
   const shuffled=possible.slice().sort(()=>rng()-0.5);
   for(let i=0;i<nErr;i++){
